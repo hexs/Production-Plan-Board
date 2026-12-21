@@ -20,7 +20,7 @@ app.config["SQLALCHEMY_DATABASE_URI"] = os.getenv("DATABASE_URL", "sqlite:///pla
 app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "change-me")
 db = SQLAlchemy(app)
 
-PIN = os.getenv("PLANNER_PIN", "1234")  # ว่าง = ไม่ล็อกหน้าแก้ไข
+PIN = os.getenv("PLANNER_PIN", "")  # ว่าง = ไม่ล็อกหน้าแก้ไข
 TZ = ZoneInfo(os.getenv("APP_TZ", "Asia/Bangkok"))
 LINES = ["Line2", "Line3"]
 CAUSES = ["เครื่องจักรขัดข้อง", "รอวัตถุดิบ", "รอชิ้นส่วน", "เปลี่ยนรุ่น", "คุณภาพ/NG", "ไฟฟ้า/ระบบ", "อื่นๆ"]
