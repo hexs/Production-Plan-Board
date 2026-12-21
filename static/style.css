@@ -545,3 +545,204 @@ body.tv {
   font-weight: 700;
   box-shadow: 0 4px 16px rgba(0, 0, 0, .4);
 }
+
+/* ---- 8-Stage Process Pills & Expandable Panel ---- */
+.mini-procs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+.mp {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: .74rem;
+  font-weight: 700;
+  border: 1px solid var(--line);
+  background: #f1f5f9;
+  color: #475569;
+  white-space: nowrap;
+}
+.mp.st-run { background: #dbeafe; border-color: #60a5fa; color: #1d4ed8; }
+.mp.st-ok { background: var(--ok-bg); border-color: #86efac; color: #166534; }
+.mp.st-late { background: var(--warn-bg); border-color: #fcd34d; color: #92400e; }
+
+.proc-box {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  margin-bottom: 10px;
+  overflow: hidden;
+}
+.proc-sum {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  cursor: pointer;
+  background: #f8fafc;
+  user-select: none;
+}
+.proc-box[open] .proc-sum { border-bottom: 1px solid var(--line-soft); }
+.proc-form { padding: 12px 14px; }
+
+/* ---- Shopfloor Station Quick-Stamp UI ---- */
+.st-wrap { max-width: 980px; }
+.st-tabs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.st-tab {
+  background: #fff;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  padding: 10px 12px;
+  border-radius: 10px;
+  justify-content: flex-start;
+  font-size: .95rem;
+}
+.st-tab:hover { background: #f8fafc; border-color: #94a3b8; color: var(--ink); }
+.st-tab.active {
+  background: var(--acc);
+  border-color: var(--acc);
+  color: #fff;
+  box-shadow: 0 3px 10px rgba(37, 99, 235, .25);
+}
+.st-tab.active .mute { color: #dbeafe; }
+
+.st-job { border-left: 5px solid var(--line); }
+.st-job.bd-run { border-left-color: var(--acc); }
+.st-job.bd-ok { border-left-color: var(--ok); }
+.st-job.bd-late { border-left-color: var(--warn); }
+
+.st-times {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.st-tbox {
+  background: #f8fafc;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+}
+.st-tbox b { font-size: 1.12rem; }
+
+.st-actions { display: flex; gap: 10px; align-items: stretch; flex-wrap: wrap; }
+.st-big {
+  flex: 1;
+  min-width: 170px;
+  padding: 13px 16px;
+  font-size: 1.05rem;
+  border-radius: 10px;
+}
+.st-big.start { background: var(--acc); border-color: var(--acc); }
+.st-big.end { background: var(--ok); border-color: var(--ok); }
+.st-big.end:hover { background: #15803d; border-color: #15803d; }
+
+/* ---- TV 8-Stage Pipeline & Mini Process Indicators ---- */
+.tv-now-top { display: flex; align-items: baseline; flex-wrap: wrap; gap: .4vw; }
+.tv-now-stat { margin-left: auto; font-size: .92em; }
+.tv-cur-tag {
+  font-size: .78em;
+  font-weight: 700;
+  padding: .1vw .55vw;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, .18);
+  border: 1px solid #38bdf8;
+  color: #7dd3fc;
+}
+.tv-ng-sum {
+  font-size: .76em;
+  font-weight: 700;
+  padding: .1vw .5vw;
+  border-radius: 999px;
+  background: rgba(248, 113, 113, .2);
+  border: 1px solid var(--bad);
+  color: #fca5a5;
+}
+
+.tv-pipe {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: .4vw;
+  margin-top: .45vw;
+}
+.tv-st {
+  background: #0f172a;
+  border: 1px solid var(--line);
+  border-radius: .4vw;
+  padding: .28vw .42vw;
+  font-size: .64em;
+  line-height: 1.25;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.tv-sn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .2vw;
+  font-weight: 700;
+  color: #cbd5e1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tv-st-t {
+  font-variant-numeric: tabular-nums;
+  color: var(--mute);
+  margin-top: .12vw;
+}
+.tv-ng {
+  font-style: normal;
+  font-size: .88em;
+  padding: 0 .3vw;
+  border-radius: .25vw;
+  background: rgba(248, 113, 113, .25);
+  color: #fca5a5;
+}
+.tv-st.st-run {
+  border-color: var(--cur);
+  background: rgba(56, 189, 248, .14);
+  animation: tvPulse 1.8s ease-in-out infinite;
+}
+.tv-st.st-run .tv-sn, .tv-st.st-run .tv-st-t { color: #e0f2fe; font-weight: 700; }
+.tv-st.st-ok {
+  border-color: rgba(52, 211, 153, .55);
+  background: rgba(16, 185, 129, .13);
+}
+.tv-st.st-ok .tv-sn { color: #6ee7b7; }
+.tv-st.st-ok .tv-st-t { color: #a7f3d0; }
+.tv-st.st-late {
+  border-color: rgba(251, 191, 36, .65);
+  background: rgba(245, 158, 11, .15);
+}
+.tv-st.st-late .tv-sn, .tv-st.st-late .tv-st-t { color: #fde68a; }
+
+@keyframes tvPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, .35); }
+  50% { box-shadow: 0 0 10px 2px rgba(56, 189, 248, .45); }
+}
+
+.tv-mps { display: flex; gap: .2vw; flex-wrap: nowrap; margin-top: .2vw; }
+.tv-mp {
+  font-style: normal;
+  font-size: .68em;
+  font-weight: 700;
+  padding: .05vw .28vw;
+  border-radius: .22vw;
+  background: #1e293b;
+  color: #64748b;
+  border: 1px solid #334155;
+}
+.tv-mp.st-run { background: rgba(56, 189, 248, .22); color: #7dd3fc; border-color: #38bdf8; }
+.tv-mp.st-ok { background: rgba(16, 185, 129, .2); color: #6ee7b7; border-color: #34d399; }
+.tv-mp.st-late { background: rgba(245, 158, 11, .22); color: #fcd34d; border-color: #fbbf24; }

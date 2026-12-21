@@ -24,6 +24,17 @@ PIN = os.getenv("PLANNER_PIN", "")  # ว่าง = ไม่ล็อกหน
 TZ = ZoneInfo(os.getenv("APP_TZ", "Asia/Bangkok"))
 LINES = ["Line2", "Line3"]
 CAUSES = ["เครื่องจักรขัดข้อง", "รอวัตถุดิบ", "รอชิ้นส่วน", "เปลี่ยนรุ่น", "คุณภาพ/NG", "ไฟฟ้า/ระบบ", "อื่นๆ"]
+PROCESSES = [
+    ("MI", "Manual insert", 0),
+    ("WS", "Wave solder", 5),
+    ("TO", "Take off", 10),
+    ("VHW", "Visual H/W", 15),
+    ("VQC", "Visual QC", 20),
+    ("AOI", "AOI", 25),
+    ("ICT", "ICT", 30),
+    ("ASM", "Assembly", 35),
+]
+PROC_MAP = {c: name for c, name, _ in PROCESSES}
 
 CHANGEOVER = 15  # นาที เมื่อเปลี่ยน Model (ไม่นับ job แรกของวัน)
 DAY0 = 480  # วันผลิตเริ่ม 08:00 (นาทีนับจาก 00:00 เกิน 1440 = ข้ามเที่ยงคืน)
@@ -74,18 +85,41 @@ class Actual(db.Model):
     __table_args__ = (db.UniqueConstraint("item_id", "slot"),)
 
 
+class ItemProcess(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    item_id = db.Column(db.Integer, db.ForeignKey("item.id"), index=True, nullable=False)
+    proc_code = db.Column(db.String(10), nullable=False)
+    plan_start = db.Column(db.String(5), default="")
+    plan_end = db.Column(db.String(5), default="")
+    act_start = db.Column(db.String(5), default="")
+    act_end = db.Column(db.String(5), default="")
+    ok_qty = db.Column(db.Integer)
+    ng_qty = db.Column(db.Integer, default=0)
+    note = db.Column(db.String(120), default="")
+    __table_args__ = (db.UniqueConstraint("item_id", "proc_code"),)
+
+
 class Delay(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     plan_id = db.Column(db.Integer, db.ForeignKey("plan.id"), index=True)
     model = db.Column(db.String(80), default="")
+    proc_code = db.Column(db.String(10), default="")
     start = db.Column(db.String(5))
     end = db.Column(db.String(5), default="")
     cause = db.Column(db.String(80), default="")
     action = db.Column(db.String(200), default="")
 
 
-with app.app_context():
+def _ensure_schema():
     db.create_all()
+    cols = {c["name"] for c in db.inspect(db.engine).get_columns("delay")}
+    if "proc_code" not in cols:
+        with db.engine.begin() as conn:
+            conn.exec_driver_sql("ALTER TABLE delay ADD COLUMN proc_code VARCHAR(10) DEFAULT ''")
+
+
+with app.app_context():
+    _ensure_schema()
 
 
 # ---------------------------------------------------------------- logic
@@ -182,6 +216,85 @@ def schedule(plan, items):
     return res
 
 
+def shift_work_min(base_m, delta_m):
+    """เลื่อนเวลาทำงานจริง (+ หรือ - นาที) โดยข้ามเวลาพักใน WORK อัตโนมัติ"""
+    if base_m is None:
+        return None
+    if delta_m == 0:
+        return round(base_m)
+    cur, rem = float(base_m), abs(float(delta_m))
+    if delta_m > 0:
+        for s, e in WORK:
+            if e <= cur + 1e-9:
+                continue
+            cur = max(cur, float(s))
+            take = min(rem, e - cur)
+            cur += take
+            rem -= take
+            if rem <= 1e-9:
+                return round(cur)
+        return round(cur + rem)
+    for s, e in reversed(WORK):
+        if s >= cur - 1e-9:
+            continue
+        cur = min(cur, float(e))
+        take = min(rem, cur - s)
+        cur -= take
+        rem -= take
+        if rem <= 1e-9:
+            return round(cur)
+    return round(max(DAY0, cur - rem))
+
+
+def sync_item_times(it):
+    rows = {r.proc_code: r for r in ItemProcess.query.filter_by(item_id=it.id)}
+    fc, lc = PROCESSES[0][0], PROCESSES[-1][0]
+    if fc in rows and rows[fc].act_start and not it.act_start:
+        it.act_start = rows[fc].act_start
+    if lc in rows and rows[lc].act_end:
+        it.act_end = rows[lc].act_end
+
+
+def build_job_processes(it, s, proc_map):
+    last_off = PROCESSES[-1][2]
+    procs, ng_sum = [], 0
+    for idx, (code, name, off) in enumerate(PROCESSES):
+        r = proc_map.get((it.id, code))
+        auto_ps = shift_work_min(s["s_abs"], off) if s["s_abs"] is not None else None
+        auto_pe = shift_work_min(s["e_abs"], off - last_off) if s["e_abs"] is not None else None
+        if auto_ps is not None and auto_pe is not None and auto_pe < auto_ps:
+            auto_pe = auto_ps
+        ps_str = r.plan_start if (r and r.plan_start) else (fmt(auto_ps) if auto_ps is not None else "")
+        pe_str = r.plan_end if (r and r.plan_end) else (fmt(auto_pe) if auto_pe is not None else "")
+        ps_abs = ab(r.plan_start) if (r and r.plan_start) else auto_ps
+        pe_abs = ab(r.plan_end) if (r and r.plan_end) else auto_pe
+        as_str, ae_str = (r.act_start if r else ""), (r.act_end if r else "")
+        as_abs = ab(as_str) if as_str else None
+        ae_abs = ab(ae_str) if ae_str else None
+        dur = (ae_abs - as_abs) if (as_abs is not None and ae_abs is not None) else None
+        s_dl = (as_abs - ps_abs) if (as_abs is not None and ps_abs is not None) else None
+        e_dl = (ae_abs - pe_abs) if (ae_abs is not None and pe_abs is not None) else None
+        ok_q = r.ok_qty if r else None
+        ng_q = (r.ng_qty or 0) if r else 0
+        ng_sum += ng_q
+        if not as_str and not ae_str:
+            st = "wait"
+        elif as_str and not ae_str:
+            st = "late" if (s_dl is not None and s_dl > 10) else "run"
+        else:
+            st = "late" if ((e_dl is not None and e_dl > 10) or ng_q > 0) else "ok"
+        procs.append(dict(
+            seq=idx + 1, code=code, name=name,
+            plan_start=ps_str, plan_end=pe_str, ps_abs=ps_abs, pe_abs=pe_abs,
+            act_start=as_str, act_end=ae_str, as_abs=as_abs, ae_abs=ae_abs,
+            duration=dur, start_delta=s_dl, end_delta=e_dl,
+            ok_qty=ok_q, ng_qty=ng_q, note=r.note if r else "", state=st,
+        ))
+    done_cnt = sum(1 for x in procs if x["act_end"])
+    cur_p = next((x for x in procs if x["act_start"] and not x["act_end"]), None)
+    return procs, done_cnt, cur_p, ng_sum
+
+
 def payload(plan):
     items = Item.query.filter_by(plan_id=plan.id).order_by(Item.seq).all()
     sch = schedule(plan, items)
@@ -189,6 +302,10 @@ def payload(plan):
     if items:
         for a in Actual.query.filter(Actual.item_id.in_([i.id for i in items])):
             acts[(a.item_id, a.slot)] = a.qty
+    proc_map = {}
+    if items:
+        for r in ItemProcess.query.filter(ItemProcess.item_id.in_([i.id for i in items])):
+            proc_map[(r.item_id, r.proc_code)] = r
     jobs = []
     for it in items:
         s = sch[it.id]
@@ -204,21 +321,27 @@ def payload(plan):
             state = "warn" if planned and diff / planned > -0.05 else "bad"
         sd = ab(it.act_start) - s["s_abs"] if it.act_start and s["s_abs"] else None
         ed = ab(it.act_end) - s["e_abs"] if it.act_end and s["e_abs"] else None
+        procs, p_done, cur_p, ng_sum = build_job_processes(it, s, proc_map)
         jobs.append(dict(id=it.id, model=it.model, wo=it.wo, qty=it.qty, lot=it.lot, ct=it.ct,
                          uph=round(3600 / it.ct) if it.ct else 0, remark=it.remark, plan=s["per"],
                          actual=a, start=s["start"], end=s["end"], s_abs=s["s_abs"], e_abs=s["e_abs"],
                          co=s["co"], over=s["over"], act_start=it.act_start, act_end=it.act_end,
                          start_delta=sd, end_delta=ed,
                          act_s_abs=ab(it.act_start) if it.act_start else None,
-                         act_e_abs=ab(it.act_end) if it.act_end else None, done=done, diff=diff, state=state))
+                         act_e_abs=ab(it.act_end) if it.act_end else None, done=done, diff=diff, state=state,
+                         processes=procs, proc_done=p_done, proc_total=len(PROCESSES),
+                         cur_proc=cur_p, ng_total=ng_sum))
     delays, total = [], 0
     for d in Delay.query.filter_by(plan_id=plan.id).order_by(Delay.id):
         m = ab(d.end) - ab(d.start) if d.start and d.end else None
         total += m or 0
-        delays.append(dict(id=d.id, model=d.model, start=d.start, end=d.end, cause=d.cause,
+        delays.append(dict(id=d.id, model=d.model, proc_code=d.proc_code or "",
+                           proc_name=PROC_MAP.get(d.proc_code or "", ""),
+                           start=d.start, end=d.end, cause=d.cause,
                            action=d.action, minutes=m))
     return dict(exists=True, line=plan.line, day=plan.day.isoformat(), rev=plan.rev, mode=plan.mode,
                 tl=timeline(plan.mode), jobs=jobs, delays=delays, loss=total,
+                processes=[dict(code=c, name=n, offset=o) for c, n, o in PROCESSES],
                 open_delay=any(not d["end"] for d in delays))
 
 
@@ -243,7 +366,7 @@ def back(p):
 
 @app.before_request
 def gate():
-    if PIN and request.endpoint not in (None, "static", "display", "api_plan", "login") \
+    if PIN and request.endpoint not in (None, "static", "display", "api_plan", "station_page", "api_stamp_process", "login") \
             and not session.get("ok"):
         return redirect(url_for("login", next=request.path))
 
@@ -301,6 +424,7 @@ def plan_page(line, d):
     p = get_plan(line, d, True)
     day = p.day
     return render_template("plan.html", p=p, d=payload(p), causes=CAUSES, modes=MODES,
+                           processes=PROCESSES,
                            products=Product.query.order_by(Product.model).all(),
                            prev=date.fromordinal(day.toordinal() - 1).isoformat(),
                            nxt=date.fromordinal(day.toordinal() + 1).isoformat(),
@@ -583,8 +707,8 @@ def export_excel(line, d):
     row += 1
 
     delay_headers = [
-        (1, 1, "ลำดับ"), (2, 2, "Model"), (3, 3, "เริ่ม"), (4, 4, "จบ"),
-        (5, 5, "เวลาสูญเสีย (นาที)"), (6, 8, "สาเหตุ"), (9, last_col, "Action")
+        (1, 1, "ลำดับ"), (2, 2, "Model"), (3, 3, "สถานี"), (4, 4, "เริ่ม"), (5, 5, "จบ"),
+        (6, 6, "เวลาสูญเสีย (นาที)"), (7, 9, "สาเหตุ"), (10, last_col, "Action")
     ]
     for c1_i, c2_i, title in delay_headers:
         if c2_i > c1_i:
@@ -610,18 +734,19 @@ def export_excel(line, d):
             vals = [
                 (1, 1, idx, al_c),
                 (2, 2, dl["model"], al_l),
-                (3, 3, dl["start"], al_c),
-                (4, 4, dl["end"] or "กำลังหยุด", al_c),
-                (5, 5, dl["minutes"], al_r),
-                (6, 8, dl["cause"], al_l),
-                (9, last_col, dl["action"], al_l),
+                (3, 3, dl.get("proc_name") or "-", al_c),
+                (4, 4, dl["start"], al_c),
+                (5, 5, dl["end"] or "กำลังหยุด", al_c),
+                (6, 6, dl["minutes"], al_r),
+                (7, 9, dl["cause"], al_l),
+                (10, last_col, dl["action"], al_l),
             ]
             for c1_i, c2_i, val, al in vals:
                 if c2_i > c1_i:
                     ws.merge_cells(start_row=row, start_column=c1_i, end_row=row, end_column=c2_i)
                 c = ws.cell(row, c1_i, val)
                 c.font, c.alignment = f_cell, al
-                if c1_i == 5:
+                if c1_i == 6:
                     c.number_format = "#,##0"
                 for ci in range(c1_i, c2_i + 1):
                     ws.cell(row, ci).border = b_cell
@@ -629,13 +754,13 @@ def export_excel(line, d):
             row += 1
 
         d_end = row - 1
-        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=4)
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=5)
         ct = ws.cell(row, 1, "รวมเวลาสูญเสียทั้งหมด (นาที)")
         ct.font, ct.fill, ct.alignment = f_bold, fill_sum, al_r
-        cm = ws.cell(row, 5, f"=SUM(E{d_start}:E{d_end})")
+        cm = ws.cell(row, 6, f"=SUM(F{d_start}:F{d_end})")
         cm.font, cm.fill, cm.alignment, cm.number_format = f_bad, fill_bad, al_r, "#,##0"
-        ws.merge_cells(start_row=row, start_column=6, end_row=row, end_column=last_col)
-        ws.cell(row, 6, "").fill = fill_sum
+        ws.merge_cells(start_row=row, start_column=7, end_row=row, end_column=last_col)
+        ws.cell(row, 7, "").fill = fill_sum
         for ci in range(1, last_col + 1):
             ws.cell(row, ci).border = b_job_bottom
             if ws.cell(row, ci).fill.fill_type is None:
@@ -659,6 +784,118 @@ def export_excel(line, d):
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
+
+    # --- Sheet 2: Process Timeline (8 กระบวนการผลิต PCB) ---
+    ws2 = wb.create_sheet("Process Timeline")
+    ws2.views.sheetView[0].showGridLines = True
+    p_cols = 15
+    ws2.merge_cells(start_row=1, start_column=1, end_row=1, end_column=p_cols)
+    t1 = ws2.cell(1, 1, f"PROCESS TIMELINE (8 STAGES) — HW {p.line}")
+    t1.font, t1.fill, t1.alignment = f_title, fill_navy, al_l
+    ws2.row_dimensions[1].height = 28
+
+    ws2.merge_cells(start_row=2, start_column=1, end_row=2, end_column=p_cols)
+    t2 = ws2.cell(2, 1, meta_txt)
+    t2.font, t2.fill, t2.alignment = f_sub, fill_navy, al_l
+    ws2.row_dimensions[2].height = 20
+
+    p_headers = [
+        "ลำดับ", "Model", "WO", "Qty วันนี้", "ขั้นที่", "กระบวนการ (Process)",
+        "เริ่มแผน", "จบแผน", "เริ่มจริง", "จบจริง",
+        "ใช้เวลา (นาที)", "จบช้า/เร็ว (นาที)", "OK", "NG", "หมายเหตุ"
+    ]
+    hr2 = 4
+    for ci, h in enumerate(p_headers, 1):
+        c = ws2.cell(hr2, ci, h)
+        c.font, c.fill, c.alignment, c.border = f_hdr, fill_blue, al_c, b_hdr
+    ws2.row_dimensions[hr2].height = 30
+
+    r2 = hr2 + 1
+    state_lbl = {"wait": "รอเริ่ม", "run": "กำลังทำ", "ok": "ปกติ", "late": "ล่าช้า/NG"}
+    if not data["jobs"]:
+        ws2.merge_cells(start_row=r2, start_column=1, end_row=r2, end_column=p_cols)
+        ce2 = ws2.cell(r2, 1, "ยังไม่มีรายการแผนการผลิต")
+        ce2.font, ce2.alignment = f_mute, al_c
+        for ci in range(1, p_cols + 1):
+            ws2.cell(r2, ci).border = b_cell
+        ws2.row_dimensions[r2].height = 24
+    else:
+        for seq_no, j in enumerate(data["jobs"], 1):
+            procs = j.get("processes") or []
+            if not procs:
+                continue
+            r_top = r2
+            r_bot = r2 + len(procs) - 1
+            for ci, val, al, nf in [
+                (1, seq_no, al_c, "0"),
+                (2, j["model"], al_l, None),
+                (3, j["wo"], al_c, None),
+                (4, j["qty"], al_r, "#,##0"),
+            ]:
+                if r_bot > r_top:
+                    ws2.merge_cells(start_row=r_top, start_column=ci, end_row=r_bot, end_column=ci)
+                c = ws2.cell(r_top, ci, val)
+                c.font = f_bold if ci == 2 else f_cell
+                c.alignment, c.fill = al, fill_act
+                if nf:
+                    c.number_format = nf
+                for rr in range(r_top, r_bot + 1):
+                    ws2.cell(rr, ci).border = b_job_bottom if rr == r_bot else b_cell
+
+            for idx_p, pr in enumerate(procs):
+                is_last = idx_p == len(procs) - 1
+                bd = b_job_bottom if is_last else b_cell
+                st = pr["state"]
+                row_vals = [
+                    (5, pr["seq"], al_c, "0"),
+                    (6, pr["name"], al_l, None),
+                    (7, pr["plan_start"] or "-", al_c, None),
+                    (8, pr["plan_end"] or "-", al_c, None),
+                    (9, pr["act_start"] or "-", al_c, None),
+                    (10, pr["act_end"] or ("กำลังทำ" if pr["act_start"] else "-"), al_c, None),
+                    (11, pr["duration"], al_r, "#,##0"),
+                    (12, pr["end_delta"], al_r, "+#,##0;-#,##0;0"),
+                    (13, pr["ok_qty"], al_r, "#,##0"),
+                    (14, pr["ng_qty"] if pr["ng_qty"] else None, al_r, "#,##0"),
+                    (15, pr["note"] or state_lbl.get(st, ""), al_l, None),
+                ]
+                for ci, val, al, nf in row_vals:
+                    c = ws2.cell(r2, ci, val)
+                    c.font = f_bold if ci == 6 else f_cell
+                    c.alignment, c.border = al, bd
+                    c.fill = fill_plan if ci in (7, 8) else fill_act
+                    if nf and val is not None:
+                        c.number_format = nf
+                if st == "ok":
+                    ws2.cell(r2, 9).fill = ws2.cell(r2, 10).fill = fill_ok
+                    ws2.cell(r2, 9).font = ws2.cell(r2, 10).font = f_ok
+                elif st == "run":
+                    ws2.cell(r2, 9).fill = ws2.cell(r2, 10).fill = fill_sum
+                    ws2.cell(r2, 10).font = f_bold
+                elif st == "late":
+                    ws2.cell(r2, 10).fill = fill_warn
+                    ws2.cell(r2, 10).font = f_warn
+                if pr["end_delta"] is not None:
+                    c_ed = ws2.cell(r2, 12)
+                    c_ed.font = f_bad if pr["end_delta"] > 0 else f_ok
+                    c_ed.fill = fill_bad if pr["end_delta"] > 10 else (fill_ok if pr["end_delta"] <= 0 else fill_warn)
+                if pr["ng_qty"]:
+                    ws2.cell(r2, 14).font, ws2.cell(r2, 14).fill = f_bad, fill_bad
+                ws2.row_dimensions[r2].height = 22
+                r2 += 1
+
+    p_widths = {
+        1: 7, 2: 24, 3: 18, 4: 11, 5: 7, 6: 18,
+        7: 10, 8: 10, 9: 10, 10: 11, 11: 13, 12: 15, 13: 10, 14: 10, 15: 24
+    }
+    for ci, w in p_widths.items():
+        ws2.column_dimensions[get_column_letter(ci)].width = w
+    ws2.freeze_panes = "G5"
+    ws2.page_setup.orientation = ws2.ORIENTATION_LANDSCAPE
+    ws2.page_setup.paperSize = ws2.PAPERSIZE_A4
+    ws2.sheet_properties.pageSetUpPr.fitToPage = True
+    ws2.page_setup.fitToWidth = 1
+    ws2.page_setup.fitToHeight = 0
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -713,6 +950,7 @@ def item_op(iid):
         it.qty, it.lot, it.ct = int(f["qty"]), int(f["lot"] or f["qty"]), float(f["ct"])
     elif op == "del":
         Actual.query.filter_by(item_id=iid).delete()
+        ItemProcess.query.filter_by(item_id=iid).delete()
         db.session.delete(it)
     else:
         q = Item.query.filter(Item.plan_id == p.id)
@@ -751,11 +989,92 @@ def save_actual(line, d):
     return back(p)
 
 
+def _clean_hhmm(val):
+    val = (val or "").strip()
+    return val if re.fullmatch(r"\d\d:\d\d", val) else ""
+
+
+@app.post("/item/<int:iid>/processes")
+def save_item_processes(iid):
+    it = db.get_or_404(Item, iid)
+    p = db.session.get(Plan, it.plan_id)
+    f = request.form
+    existing = {r.proc_code: r for r in ItemProcess.query.filter_by(item_id=iid)}
+    for code, _, _ in PROCESSES:
+        r = existing.get(code) or ItemProcess(item_id=iid, proc_code=code)
+        r.plan_start = _clean_hhmm(f.get(f"ps_{code}"))
+        r.plan_end = _clean_hhmm(f.get(f"pe_{code}"))
+        r.act_start = _clean_hhmm(f.get(f"as_{code}"))
+        r.act_end = _clean_hhmm(f.get(f"ae_{code}"))
+        ok_raw = (f.get(f"ok_{code}") or "").strip()
+        ng_raw = (f.get(f"ng_{code}") or "").strip()
+        r.ok_qty = int(ok_raw) if ok_raw != "" else None
+        r.ng_qty = max(0, int(ng_raw)) if ng_raw != "" else 0
+        r.note = (f.get(f"nt_{code}") or "").strip()[:120]
+        db.session.add(r)
+    db.session.flush()
+    sync_item_times(it)
+    db.session.commit()
+    return back(p)
+
+
+@app.post("/api/stamp_process")
+def api_stamp_process():
+    data = request.get_json(silent=True) or request.form
+    iid = int(data["item_id"])
+    code = (data.get("proc_code") or "").strip()
+    act = (data.get("action") or "").strip()
+    if code not in PROC_MAP:
+        abort(400)
+    it = db.get_or_404(Item, iid)
+    r = ItemProcess.query.filter_by(item_id=iid, proc_code=code).first()
+    if not r:
+        r = ItemProcess(item_id=iid, proc_code=code, ng_qty=0)
+        db.session.add(r)
+    cur_hm = _clean_hhmm(data.get("time")) or now().strftime("%H:%M")
+    if act == "start":
+        r.act_start = cur_hm
+    elif act == "end":
+        if not r.act_start:
+            r.act_start = cur_hm
+        r.act_end = cur_hm
+        if "ok_qty" in data and str(data["ok_qty"]).strip() != "":
+            r.ok_qty = int(data["ok_qty"])
+    elif act == "reset":
+        r.act_start, r.act_end = "", ""
+    elif act == "ng_add":
+        r.ng_qty = max(0, (r.ng_qty or 0) + int(data.get("delta", 1)))
+    elif act == "qty":
+        if "ok_qty" in data:
+            v = str(data["ok_qty"]).strip()
+            r.ok_qty = int(v) if v != "" else None
+        if "ng_qty" in data:
+            v = str(data["ng_qty"]).strip()
+            r.ng_qty = max(0, int(v)) if v != "" else 0
+        if "note" in data:
+            r.note = str(data["note"]).strip()[:120]
+    else:
+        abort(400)
+    db.session.flush()
+    sync_item_times(it)
+    db.session.commit()
+    p = db.session.get(Plan, it.plan_id)
+    if request.is_json or request.accept_mimetypes.best == "application/json":
+        return jsonify(ok=True, item_id=iid, proc_code=code,
+                       act_start=r.act_start, act_end=r.act_end,
+                       ok_qty=r.ok_qty, ng_qty=r.ng_qty or 0,
+                       item_act_start=it.act_start, item_act_end=it.act_end)
+    return back(p)
+
+
 @app.post("/plan/<line>/<d>/delay")
 def add_delay(line, d):
     p = get_plan(line, d)
     f = request.form
-    db.session.add(Delay(plan_id=p.id, model=f.get("model", ""), start=f["start"], end=f.get("end", ""),
+    proc_c = f.get("proc_code", "").strip()
+    db.session.add(Delay(plan_id=p.id, model=f.get("model", ""),
+                         proc_code=proc_c if proc_c in PROC_MAP else "",
+                         start=f["start"], end=f.get("end", ""),
                          cause=f.get("cause", ""), action=f.get("action", "")))
     db.session.commit()
     return back(p)
@@ -773,7 +1092,16 @@ def delay_op(did):
     return back(p)
 
 
-# ---------------------------------------------------------------- TV
+# ---------------------------------------------------------------- Station Stamp & TV
+@app.route("/station/<line>")
+def station_page(line):
+    if line not in LINES:
+        abort(404)
+    d = request.args.get("d") or prod_day().isoformat()
+    proc = request.args.get("proc") or PROCESSES[0][0]
+    return render_template("station.html", line=line, d=d, proc=proc, processes=PROCESSES)
+
+
 @app.route("/display/<line>")
 def display(line):
     if line not in LINES:

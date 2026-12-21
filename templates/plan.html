@@ -26,6 +26,7 @@
         </svg>
         Export Excel
       </a>
+      <a href="{{ url_for('station_page', line=p.line, d=p.day) }}" target="_blank" class="btn g">Station Stamp</a>
       <a href="{{ url_for('display', line=p.line) }}" target="_blank" class="btn g">เปิดจอ TV</a>
       <a href="{{ url_for('index', d=p.day) }}" class="btn g">หน้าแรก</a>
     </form>
@@ -122,6 +123,11 @@
             <div class="pj l">
               <b>{{ j.model }}</b>
               <div class="mute sm">{{ j.wo }} ×{{ j.qty }}<br>แผน {{ j.start or '-' }}–{{ j.end or '-' }}</div>
+              <div class="mini-procs">
+                {% for pr in j.processes %}
+                <span class="mp st-{{ pr.state }}" title="{{ pr.seq }}. {{ pr.name }} ({{ pr.act_start or '--:--' }}–{{ pr.act_end or '--:--' }})">{{ pr.code }}</span>
+                {% endfor %}
+              </div>
             </div>
             <div class="pt">
               <input type="time" name="s_{{ j.id }}" value="{{ j.act_start }}">
@@ -167,10 +173,105 @@
   </div>
 
   <div class="card">
+    <div class="bar" style="margin-bottom:10px">
+      <h2 style="margin:0">เวลาเริ่ม–สิ้นสุดรายกระบวนการ (8 PCB Stages)</h2>
+      <span class="mute sm">คลิกแต่ละ Job เพื่อลงเวลาเริ่ม/จบจริง แผนรายสถานี และยอด OK/NG</span>
+      <a href="{{ url_for('station_page', line=p.line, d=p.day) }}" target="_blank" class="btn g sm sp">เปิดหน้ากดประจำสถานี (มือถือ/แท็บเล็ต)</a>
+    </div>
+    {% for j in d.jobs %}
+    <details class="proc-box" {{ 'open' if loop.first or j.cur_proc else '' }}>
+      <summary class="proc-sum">
+        <div>
+          <b>{{ loop.index }}. {{ j.model }}</b>
+          <span class="mute sm">&nbsp; WO {{ j.wo or '-' }} ×{{ j.qty }}</span>
+        </div>
+        <div class="mini-procs">
+          {% for pr in j.processes %}
+          <span class="mp st-{{ pr.state }}">{{ pr.name }} {% if pr.act_end %}✓{% elif pr.act_start %}▶{% endif %}</span>
+          {% endfor %}
+        </div>
+        <div class="bar sp" style="gap:6px">
+          <span class="badge rev">เสร็จ {{ j.proc_done }}/{{ j.proc_total }}</span>
+          {% if j.ng_total > 0 %}<span class="badge over" style="margin:0">NG {{ j.ng_total }}</span>{% endif %}
+        </div>
+      </summary>
+      <form method="post" action="{{ url_for('save_item_processes', iid=j.id) }}" class="proc-form">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:44px">#</th>
+                <th class="l">กระบวนการ</th>
+                <th>แผน (เริ่ม–จบ)</th>
+                <th>เริ่มจริง</th>
+                <th>จบจริง</th>
+                <th>ใช้เวลา</th>
+                <th>OK</th>
+                <th>NG</th>
+                <th class="l">หมายเหตุ</th>
+              </tr>
+            </thead>
+            <tbody>
+            {% for pr in j.processes %}
+              <tr data-iid="{{ j.id }}" data-code="{{ pr.code }}">
+                <td><b>{{ pr.seq }}</b></td>
+                <td class="l">
+                  <b>{{ pr.name }}</b>
+                  <div><span class="mp st-{{ pr.state }}">{{ pr.code }}</span></div>
+                </td>
+                <td>
+                  <div class="act-btns">
+                    <input type="time" name="ps_{{ pr.code }}" value="{{ pr.plan_start }}" style="width:106px">
+                    <span>–</span>
+                    <input type="time" name="pe_{{ pr.code }}" value="{{ pr.plan_end }}" style="width:106px">
+                  </div>
+                </td>
+                <td>
+                  <div class="act-btns">
+                    <input type="time" name="as_{{ pr.code }}" value="{{ pr.act_start }}" style="width:108px">
+                    <button type="button" class="g sm" onclick="qStamp(this,'start')">เริ่ม</button>
+                  </div>
+                </td>
+                <td>
+                  <div class="act-btns">
+                    <input type="time" name="ae_{{ pr.code }}" value="{{ pr.act_end }}" style="width:108px">
+                    <button type="button" class="g sm" onclick="qStamp(this,'end')">จบ</button>
+                  </div>
+                </td>
+                <td class="sm">
+                  {% if pr.duration is not none %}<b>{{ pr.duration }} น.</b>{% else %}<span class="mute">-</span>{% endif %}
+                  {% if pr.end_delta is not none %}
+                    <div class="{{ 's-bad' if pr.end_delta > 0 else 's-ok' }}">({{ '%+d' % pr.end_delta }} น.)</div>
+                  {% endif %}
+                </td>
+                <td><input class="n" type="number" min="0" name="ok_{{ pr.code }}" value="{{ '' if pr.ok_qty is none else pr.ok_qty }}" placeholder="{{ j.qty }}"></td>
+                <td><input class="n" type="number" min="0" name="ng_{{ pr.code }}" value="{{ pr.ng_qty or '' }}" placeholder="0"></td>
+                <td><input name="nt_{{ pr.code }}" value="{{ pr.note }}" placeholder="หมายเหตุสถานี"></td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <div class="bar" style="margin-top:10px">
+          <button class="sm">บันทึกทั้ง 8 กระบวนการ ({{ j.model }})</button>
+          <span class="mute sm">ปุ่ม "เริ่ม" / "จบ" จะบันทึกเวลาปัจจุบันลงระบบทันที</span>
+        </div>
+      </form>
+    </details>
+    {% else %}
+    <div class="mute" style="padding:12px 0">ยังไม่มีรายการ job</div>
+    {% endfor %}
+  </div>
+
+  <div class="card">
     <h2>Cause of delay</h2>
     <form class="bar form-box" style="margin-top:0;margin-bottom:14px" method="post" action="{{ url_for('add_delay', line=p.line, d=p.day) }}">
-      <input name="model" list="jm" placeholder="Model" style="min-width:170px">
+      <input name="model" list="jm" placeholder="Model" style="min-width:160px">
       <datalist id="jm">{% for j in d.jobs %}<option value="{{ j.model }}">{% endfor %}</datalist>
+      <select name="proc_code" aria-label="สถานีที่หยุด">
+        <option value="">-- ทุกสถานี / ทั้งไลน์ --</option>
+        {% for code, name, _ in processes %}<option value="{{ code }}">{{ name }}</option>{% endfor %}
+      </select>
       <label class="bar" style="gap:6px">เริ่ม <input type="time" name="start" value="{{ now }}" required></label>
       <label class="bar" style="gap:6px">จบ <input type="time" name="end"></label>
       <select name="cause">{% for c in causes %}<option>{{ c }}</option>{% endfor %}</select>
@@ -183,6 +284,7 @@
         <thead>
           <tr>
             <th class="l">Model</th>
+            <th>สถานี</th>
             <th>เริ่ม</th>
             <th>จบ</th>
             <th>นาที</th>
@@ -195,6 +297,7 @@
         {% for x in d.delays %}
           <tr>
             <td class="l"><b>{{ x.model or '-' }}</b></td>
+            <td>{% if x.proc_name %}<span class="badge rev">{{ x.proc_name }}</span>{% else %}<span class="mute">-</span>{% endif %}</td>
             <td>{{ x.start }}</td>
             <td>{{ x.end or 'กำลังหยุด' }}</td>
             <td><b>{{ x.minutes if x.minutes is not none else '-' }}</b></td>
@@ -208,7 +311,7 @@
             </td>
           </tr>
         {% else %}
-          <tr><td colspan="7" class="mute" style="padding:16px">ยังไม่มีบันทึกการหยุดการผลิต</td></tr>
+          <tr><td colspan="8" class="mute" style="padding:16px">ยังไม่มีบันทึกการหยุดการผลิต</td></tr>
         {% endfor %}
         </tbody>
       </table>
@@ -226,6 +329,14 @@ function stamp(name){
   const f=document.getElementById('af'), d=new Date(), z=n=>String(n).padStart(2,'0');
   f.elements[name].value=z(d.getHours())+':'+z(d.getMinutes());
   f.requestSubmit();
+}
+async function qStamp(btn, action){
+  const tr=btn.closest('tr'), iid=tr.dataset.iid, code=tr.dataset.code;
+  btn.disabled=true;
+  try{
+    const r=await fetch('/api/stamp_process',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({item_id:Number(iid),proc_code:code,action})});
+    if(r.ok) location.reload();
+  }finally{ btn.disabled=false; }
 }
 </script>
 {% endblock %}

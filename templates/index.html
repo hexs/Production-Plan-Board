@@ -15,6 +15,7 @@
           <tr>
             <th class="l">Production Line</th>
             <th>จัดการแผน & Actual</th>
+            <th>ลงเวลารายสถานี</th>
             <th>หน้าจอแสดงผล</th>
           </tr>
         </thead>
@@ -23,6 +24,7 @@
           <tr>
             <td class="l"><b>HW {{ l }}</b></td>
             <td><a class="btn sm" href="{{ url_for('plan_page', line=l, d=d) }}">แก้ไขแผน / กรอก Actual</a></td>
+            <td><a class="btn g sm" href="{{ url_for('station_page', line=l, d=d) }}">Station Stamp (8 ขั้นตอน)</a></td>
             <td><a class="btn g sm" href="{{ url_for('display', line=l) }}" target="_blank">เปิดจอ TV</a></td>
           </tr>
         {% endfor %}
