@@ -746,3 +746,35 @@ body.tv {
 .tv-mp.st-run { background: rgba(56, 189, 248, .22); color: #7dd3fc; border-color: #38bdf8; }
 .tv-mp.st-ok { background: rgba(16, 185, 129, .2); color: #6ee7b7; border-color: #34d399; }
 .tv-mp.st-late { background: rgba(245, 158, 11, .22); color: #fcd34d; border-color: #fbbf24; }
+
+/* ---- Multi-Day & Carry-Over WIP Styles ---- */
+.mp.st-next { background: #ede9fe; border-color: #c4b5fd; color: #5b21b6; }
+.mp.st-skip { background: #f8fafc; border-color: #e2e8f0; color: #94a3b8; text-decoration: line-through; }
+.row-skip td { opacity: .55; }
+.wip-card { border-color: #c4b5fd; background: #faf5ff; }
+.wip-box { border-color: #ddd6fe; }
+.wip-tag { background: #ede9fe; color: #5b21b6; border-color: #c4b5fd; }
+
+/* ---- TV Multi-Day, Skip & WIP Indicators ---- */
+.tv-st.st-next {
+  border-color: rgba(167, 139, 250, .6);
+  background: rgba(139, 92, 246, .16);
+}
+.tv-st.st-next .tv-sn, .tv-st.st-next .tv-st-t { color: #ddd6fe; }
+.tv-st.st-skip { opacity: .42; }
+.tv-st.st-skip .tv-sn { text-decoration: line-through; }
+
+.tv-mp.st-next { background: rgba(139, 92, 246, .25); color: #ddd6fe; border-color: #a78bfa; }
+.tv-mp.st-skip { opacity: .38; text-decoration: line-through; }
+
+.tv-wip-tag {
+  font-size: .76em;
+  font-weight: 700;
+  padding: .1vw .55vw;
+  border-radius: 999px;
+  background: rgba(139, 92, 246, .22);
+  border: 1px solid #a78bfa;
+  color: #e9d5ff;
+}
+.tv-wip-foot { color: #ddd6fe; }
+.tv .lg i.nx { background: #a78bfa; }

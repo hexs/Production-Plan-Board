@@ -172,22 +172,20 @@
     </form>
   </div>
 
-  <div class="card">
-    <div class="bar" style="margin-bottom:10px">
-      <h2 style="margin:0">เวลาเริ่ม–สิ้นสุดรายกระบวนการ (8 PCB Stages)</h2>
-      <span class="mute sm">คลิกแต่ละ Job เพื่อลงเวลาเริ่ม/จบจริง แผนรายสถานี และยอด OK/NG</span>
-      <a href="{{ url_for('station_page', line=p.line, d=p.day) }}" target="_blank" class="btn g sm sp">เปิดหน้ากดประจำสถานี (มือถือ/แท็บเล็ต)</a>
-    </div>
-    {% for j in d.jobs %}
-    <details class="proc-box" {{ 'open' if loop.first or j.cur_proc else '' }}>
+  {% macro proc_editor(j, idx_label, is_wip=False) %}
+    <details class="proc-box {{ 'wip-box' if is_wip else '' }}" {{ 'open' if (not is_wip and loop is defined and loop.first) or j.cur_proc or (is_wip and j.scheduled_today) else '' }}>
       <summary class="proc-sum">
         <div>
-          <b>{{ loop.index }}. {{ j.model }}</b>
+          {% if is_wip %}<span class="badge wip-tag">ค้างจาก {{ j.origin_short }}</span> {% endif %}
+          <b>{{ idx_label }} {{ j.model }}</b>
           <span class="mute sm">&nbsp; WO {{ j.wo or '-' }} ×{{ j.qty }}</span>
         </div>
         <div class="mini-procs">
           {% for pr in j.processes %}
-          <span class="mp st-{{ pr.state }}">{{ pr.name }} {% if pr.act_end %}✓{% elif pr.act_start %}▶{% endif %}</span>
+          <span class="mp st-{{ pr.state }}">
+            {{ pr.name }}
+            {% if pr.skip %}⊘{% elif pr.act_end %}✓{% elif pr.act_start %}▶{% elif pr.day_offset > 0 %}(+{{ pr.day_offset }}d){% endif %}
+          </span>
           {% endfor %}
         </div>
         <div class="bar sp" style="gap:6px">
@@ -196,45 +194,59 @@
         </div>
       </summary>
       <form method="post" action="{{ url_for('save_item_processes', iid=j.id) }}" class="proc-form">
+        <input type="hidden" name="return_day" value="{{ p.day.isoformat() }}">
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th style="width:44px">#</th>
+                <th style="width:38px">#</th>
                 <th class="l">กระบวนการ</th>
+                <th>วันตามแผน / เลื่อนวัน</th>
                 <th>แผน (เริ่ม–จบ)</th>
-                <th>เริ่มจริง</th>
-                <th>จบจริง</th>
+                <th>เริ่มจริง (วัน / เวลา)</th>
+                <th>จบจริง (วัน / เวลา)</th>
                 <th>ใช้เวลา</th>
                 <th>OK</th>
                 <th>NG</th>
+                <th>ข้าม</th>
                 <th class="l">หมายเหตุ</th>
               </tr>
             </thead>
             <tbody>
             {% for pr in j.processes %}
-              <tr data-iid="{{ j.id }}" data-code="{{ pr.code }}">
+              <tr data-iid="{{ j.id }}" data-code="{{ pr.code }}" class="{{ 'row-skip' if pr.skip else '' }}">
                 <td><b>{{ pr.seq }}</b></td>
                 <td class="l">
                   <b>{{ pr.name }}</b>
-                  <div><span class="mp st-{{ pr.state }}">{{ pr.code }}</span></div>
+                  <div><span class="mp st-{{ pr.state }}">{{ pr.code }}{% if pr.plan_day_short %} · {{ pr.plan_day_short }}{% endif %}</span></div>
                 </td>
                 <td>
                   <div class="act-btns">
-                    <input type="time" name="ps_{{ pr.code }}" value="{{ pr.plan_start }}" style="width:106px">
-                    <span>–</span>
-                    <input type="time" name="pe_{{ pr.code }}" value="{{ pr.plan_end }}" style="width:106px">
+                    <input type="date" name="pd_{{ pr.code }}" value="{{ pr.plan_day }}" style="width:134px">
+                    <button type="button" class="g sm" title="เลื่อนสถานีนี้และสถานีถัดไป +1 วัน" onclick="shiftPlan(this, 1, true)">+1d↓</button>
+                    {% if pr.day_offset > 0 %}
+                    <button type="button" class="g sm" title="ลดวันนัดหมาย -1 วัน" onclick="shiftPlan(this, -1, true)">-1d↓</button>
+                    {% endif %}
                   </div>
                 </td>
                 <td>
                   <div class="act-btns">
-                    <input type="time" name="as_{{ pr.code }}" value="{{ pr.act_start }}" style="width:108px">
+                    <input type="time" name="ps_{{ pr.code }}" value="{{ pr.plan_start }}" style="width:98px">
+                    <span>–</span>
+                    <input type="time" name="pe_{{ pr.code }}" value="{{ pr.plan_end }}" style="width:98px">
+                  </div>
+                </td>
+                <td>
+                  <div class="act-btns">
+                    <input type="date" name="ad_{{ pr.code }}" value="{{ pr.act_day }}" style="width:128px" title="วันที่เริ่มจริง">
+                    <input type="time" name="as_{{ pr.code }}" value="{{ pr.act_start }}" style="width:98px">
                     <button type="button" class="g sm" onclick="qStamp(this,'start')">เริ่ม</button>
                   </div>
                 </td>
                 <td>
                   <div class="act-btns">
-                    <input type="time" name="ae_{{ pr.code }}" value="{{ pr.act_end }}" style="width:108px">
+                    <input type="date" name="aed_{{ pr.code }}" value="{{ pr.act_end_day }}" style="width:128px" title="วันที่จบจริง">
+                    <input type="time" name="ae_{{ pr.code }}" value="{{ pr.act_end }}" style="width:98px">
                     <button type="button" class="g sm" onclick="qStamp(this,'end')">จบ</button>
                   </div>
                 </td>
@@ -244,8 +256,9 @@
                     <div class="{{ 's-bad' if pr.end_delta > 0 else 's-ok' }}">({{ '%+d' % pr.end_delta }} น.)</div>
                   {% endif %}
                 </td>
-                <td><input class="n" type="number" min="0" name="ok_{{ pr.code }}" value="{{ '' if pr.ok_qty is none else pr.ok_qty }}" placeholder="{{ j.qty }}"></td>
-                <td><input class="n" type="number" min="0" name="ng_{{ pr.code }}" value="{{ pr.ng_qty or '' }}" placeholder="0"></td>
+                <td><input class="n" type="number" min="0" name="ok_{{ pr.code }}" value="{{ '' if pr.ok_qty is none else pr.ok_qty }}" placeholder="{{ j.qty }}" style="width:76px"></td>
+                <td><input class="n" type="number" min="0" name="ng_{{ pr.code }}" value="{{ pr.ng_qty or '' }}" placeholder="0" style="width:68px"></td>
+                <td><input type="checkbox" name="sk_{{ pr.code }}" value="1" {{ 'checked' if pr.skip else '' }} style="width:18px;height:18px;min-width:18px"></td>
                 <td><input name="nt_{{ pr.code }}" value="{{ pr.note }}" placeholder="หมายเหตุสถานี"></td>
               </tr>
             {% endfor %}
@@ -254,12 +267,34 @@
         </div>
         <div class="bar" style="margin-top:10px">
           <button class="sm">บันทึกทั้ง 8 กระบวนการ ({{ j.model }})</button>
-          <span class="mute sm">ปุ่ม "เริ่ม" / "จบ" จะบันทึกเวลาปัจจุบันลงระบบทันที</span>
+          <span class="mute sm">ปุ่ม "+1d↓" เลื่อนวันนัดตั้งแต่สถานีนั้นถึง Assembly พร้อมกันทันที</span>
         </div>
       </form>
     </details>
+  {% endmacro %}
+
+  {% if d.wip_jobs %}
+  <div class="card wip-card">
+    <div class="bar" style="margin-bottom:10px">
+      <h2 style="margin:0">📦 งานค้างข้ามวัน / นัดทำต่อวันนี้ ({{ d.wip_jobs|length }} WO)</h2>
+      <span class="mute sm">ดึงอัตโนมัติจากแผนวันก่อนหน้าที่ยังเหลือสถานีรอเทสต์หรือประกอบ (เช่น AOI, ICT, Assembly)</span>
+    </div>
+    {% for w in d.wip_jobs %}
+      {{ proc_editor(w, 'WIP #' ~ loop.index, True) }}
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  <div class="card">
+    <div class="bar" style="margin-bottom:10px">
+      <h2 style="margin:0">เวลาเริ่ม–สิ้นสุดรายกระบวนการ (8 PCB Stages)</h2>
+      <span class="mute sm">กำหนดวันนัดข้ามวัน (+1d↓), เวลาเริ่ม/จบจริง, ข้ามสถานี (N/A) และยอด OK/NG</span>
+      <a href="{{ url_for('station_page', line=p.line, d=p.day) }}" target="_blank" class="btn g sm sp">เปิดหน้ากดประจำสถานี (มือถือ/แท็บเล็ต)</a>
+    </div>
+    {% for j in d.jobs %}
+      {{ proc_editor(j, loop.index ~ '.', False) }}
     {% else %}
-    <div class="mute" style="padding:12px 0">ยังไม่มีรายการ job</div>
+    <div class="mute" style="padding:12px 0">ยังไม่มีรายการ job ของวันนี้</div>
     {% endfor %}
   </div>
 
@@ -330,11 +365,20 @@ function stamp(name){
   f.elements[name].value=z(d.getHours())+':'+z(d.getMinutes());
   f.requestSubmit();
 }
+const VIEW_DAY = {{ p.day.isoformat() | tojson }};
 async function qStamp(btn, action){
   const tr=btn.closest('tr'), iid=tr.dataset.iid, code=tr.dataset.code;
   btn.disabled=true;
   try{
-    const r=await fetch('/api/stamp_process',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({item_id:Number(iid),proc_code:code,action})});
+    const r=await fetch('/api/stamp_process',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({item_id:Number(iid),proc_code:code,action,day:VIEW_DAY})});
+    if(r.ok) location.reload();
+  }finally{ btn.disabled=false; }
+}
+async function shiftPlan(btn, days, cascade){
+  const tr=btn.closest('tr'), iid=tr.dataset.iid, code=tr.dataset.code;
+  btn.disabled=true;
+  try{
+    const r=await fetch('/api/stamp_process',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({item_id:Number(iid),proc_code:code,action:'shift_plan',days,cascade})});
     if(r.ok) location.reload();
   }finally{ btn.disabled=false; }
 }

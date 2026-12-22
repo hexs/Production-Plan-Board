@@ -89,10 +89,14 @@ class ItemProcess(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     item_id = db.Column(db.Integer, db.ForeignKey("item.id"), index=True, nullable=False)
     proc_code = db.Column(db.String(10), nullable=False)
+    plan_day = db.Column(db.String(10), default="")
     plan_start = db.Column(db.String(5), default="")
     plan_end = db.Column(db.String(5), default="")
+    act_day = db.Column(db.String(10), default="")
     act_start = db.Column(db.String(5), default="")
+    act_end_day = db.Column(db.String(10), default="")
     act_end = db.Column(db.String(5), default="")
+    skip = db.Column(db.Boolean, default=False)
     ok_qty = db.Column(db.Integer)
     ng_qty = db.Column(db.Integer, default=0)
     note = db.Column(db.String(120), default="")
@@ -112,10 +116,20 @@ class Delay(db.Model):
 
 def _ensure_schema():
     db.create_all()
-    cols = {c["name"] for c in db.inspect(db.engine).get_columns("delay")}
-    if "proc_code" not in cols:
+    insp = db.inspect(db.engine)
+    d_cols = {c["name"] for c in insp.get_columns("delay")}
+    p_cols = {c["name"] for c in insp.get_columns("item_process")}
+    alters = []
+    if "proc_code" not in d_cols:
+        alters.append("ALTER TABLE delay ADD COLUMN proc_code VARCHAR(10) DEFAULT ''")
+    for cn, ct in [("plan_day", "VARCHAR(10) DEFAULT ''"), ("act_day", "VARCHAR(10) DEFAULT ''"),
+                   ("act_end_day", "VARCHAR(10) DEFAULT ''"), ("skip", "BOOLEAN DEFAULT 0")]:
+        if cn not in p_cols:
+            alters.append(f"ALTER TABLE item_process ADD COLUMN {cn} {ct}")
+    if alters:
         with db.engine.begin() as conn:
-            conn.exec_driver_sql("ALTER TABLE delay ADD COLUMN proc_code VARCHAR(10) DEFAULT ''")
+            for sql in alters:
+                conn.exec_driver_sql(sql)
 
 
 with app.app_context():
@@ -246,53 +260,150 @@ def shift_work_min(base_m, delta_m):
     return round(max(DAY0, cur - rem))
 
 
+def _parse_iso_day(s, fallback):
+    if s:
+        try:
+            return date.fromisoformat(s)
+        except ValueError:
+            pass
+    return fallback
+
+
+def _short_d(iso_s, origin_iso):
+    if not iso_s or iso_s == origin_iso:
+        return ""
+    try:
+        d = date.fromisoformat(iso_s)
+        return f"{d.day:02d}/{d.month:02d}"
+    except ValueError:
+        return ""
+
+
+def work_elapsed_min(d1, m1, d2, m2, mode="day"):
+    if d1 is None or m1 is None or d2 is None or m2 is None:
+        return None
+    days = (d2 - d1).days
+    if days == 0:
+        return m2 - m1
+    if days < 0:
+        return (days * 1440) + (m2 - m1)
+    lim = MODES.get(mode, MODES["day"])["limit"]
+    ws = [(s, e) for s, e in WORK if e <= lim]
+    day_work = sum(e - s for s, e in ws)
+    first_rem = sum(max(0, e - max(s, m1)) for s, e in ws if e > m1)
+    last_done = sum(max(0, min(e, m2) - s) for s, e in ws if s < m2)
+    if m2 > lim:
+        last_done += (m2 - lim)
+    return round(first_rem + max(0, days - 1) * day_work + last_done)
+
+
 def sync_item_times(it):
+    p = db.session.get(Plan, it.plan_id)
+    orig = p.day.isoformat() if p else ""
     rows = {r.proc_code: r for r in ItemProcess.query.filter_by(item_id=it.id)}
-    fc, lc = PROCESSES[0][0], PROCESSES[-1][0]
+    fc = PROCESSES[0][0]
     if fc in rows and rows[fc].act_start and not it.act_start:
-        it.act_start = rows[fc].act_start
-    if lc in rows and rows[lc].act_end:
-        it.act_end = rows[lc].act_end
+        if not rows[fc].act_day or rows[fc].act_day == orig:
+            it.act_start = rows[fc].act_start
+    same_ends, all_done = [], True
+    for code, _, _ in PROCESSES:
+        r = rows.get(code)
+        if r and r.skip:
+            continue
+        pd = r.plan_day if (r and r.plan_day) else orig
+        aed = r.act_end_day if (r and r.act_end_day) else (r.act_day if (r and r.act_day) else orig)
+        if pd > orig or aed > orig:
+            continue
+        if r and r.act_end:
+            same_ends.append(r.act_end)
+        else:
+            all_done = False
+    if all_done and same_ends:
+        it.act_end = same_ends[-1]
 
 
-def build_job_processes(it, s, proc_map):
+def build_job_processes(it, s, proc_map, origin_day, view_day=None, mode="day"):
+    orig_iso = origin_day.isoformat()
+    view_iso = (view_day or origin_day).isoformat()
     last_off = PROCESSES[-1][2]
     procs, ng_sum = [], 0
     for idx, (code, name, off) in enumerate(PROCESSES):
         r = proc_map.get((it.id, code))
-        auto_ps = shift_work_min(s["s_abs"], off) if s["s_abs"] is not None else None
-        auto_pe = shift_work_min(s["e_abs"], off - last_off) if s["e_abs"] is not None else None
+        is_skip = bool(r and r.skip)
+        p_day_iso = (r.plan_day if r and r.plan_day else orig_iso)
+        p_day_obj = _parse_iso_day(p_day_iso, origin_day)
+        auto_ps = shift_work_min(s["s_abs"], off) if (s["s_abs"] is not None and p_day_iso == orig_iso) else None
+        auto_pe = shift_work_min(s["e_abs"], off - last_off) if (s["e_abs"] is not None and p_day_iso == orig_iso) else None
         if auto_ps is not None and auto_pe is not None and auto_pe < auto_ps:
             auto_pe = auto_ps
         ps_str = r.plan_start if (r and r.plan_start) else (fmt(auto_ps) if auto_ps is not None else "")
         pe_str = r.plan_end if (r and r.plan_end) else (fmt(auto_pe) if auto_pe is not None else "")
-        ps_abs = ab(r.plan_start) if (r and r.plan_start) else auto_ps
-        pe_abs = ab(r.plan_end) if (r and r.plan_end) else auto_pe
+        ps_abs = ab(ps_str) if ps_str else None
+        pe_abs = ab(pe_str) if pe_str else None
         as_str, ae_str = (r.act_start if r else ""), (r.act_end if r else "")
-        as_abs = ab(as_str) if as_str else None
-        ae_abs = ab(ae_str) if ae_str else None
-        dur = (ae_abs - as_abs) if (as_abs is not None and ae_abs is not None) else None
-        s_dl = (as_abs - ps_abs) if (as_abs is not None and ps_abs is not None) else None
-        e_dl = (ae_abs - pe_abs) if (ae_abs is not None and pe_abs is not None) else None
-        ok_q = r.ok_qty if r else None
-        ng_q = (r.ng_qty or 0) if r else 0
+        as_day_iso = (r.act_day if r and r.act_day else (p_day_iso if as_str else ""))
+        ae_day_iso = (r.act_end_day if r and r.act_end_day else (as_day_iso if ae_str else ""))
+        as_day_obj = _parse_iso_day(as_day_iso, p_day_obj) if as_str else None
+        ae_day_obj = _parse_iso_day(ae_day_iso, as_day_obj or p_day_obj) if ae_str else None
+        as_abs, ae_abs = (ab(as_str) if as_str else None), (ab(ae_str) if ae_str else None)
+        dur = work_elapsed_min(as_day_obj, as_abs, ae_day_obj, ae_abs, mode) if (as_abs is not None and ae_abs is not None) else None
+        s_dl = work_elapsed_min(p_day_obj, ps_abs, as_day_obj, as_abs, mode) if (as_abs is not None and ps_abs is not None) else None
+        e_dl = work_elapsed_min(p_day_obj, pe_abs, ae_day_obj, ae_abs, mode) if (ae_abs is not None and pe_abs is not None) else None
+        ok_q, ng_q = (r.ok_qty if r else None), ((r.ng_qty or 0) if r else 0)
         ng_sum += ng_q
-        if not as_str and not ae_str:
-            st = "wait"
+        if is_skip:
+            st = "skip"
+        elif not as_str and not ae_str:
+            st = "next" if p_day_iso > view_iso else ("late" if p_day_iso < view_iso else "wait")
         elif as_str and not ae_str:
-            st = "late" if (s_dl is not None and s_dl > 10) else "run"
+            st = "late" if ((s_dl is not None and s_dl > 10) or as_day_iso < view_iso) else "run"
         else:
             st = "late" if ((e_dl is not None and e_dl > 10) or ng_q > 0) else "ok"
         procs.append(dict(
-            seq=idx + 1, code=code, name=name,
+            seq=idx + 1, code=code, name=name, skip=is_skip,
+            plan_day=p_day_iso, plan_day_short=_short_d(p_day_iso, orig_iso),
+            day_offset=(p_day_obj - origin_day).days,
             plan_start=ps_str, plan_end=pe_str, ps_abs=ps_abs, pe_abs=pe_abs,
+            act_day=as_day_iso, act_day_short=_short_d(as_day_iso, orig_iso),
+            act_end_day=ae_day_iso, act_end_day_short=_short_d(ae_day_iso, orig_iso),
             act_start=as_str, act_end=ae_str, as_abs=as_abs, ae_abs=ae_abs,
             duration=dur, start_delta=s_dl, end_delta=e_dl,
             ok_qty=ok_q, ng_qty=ng_q, note=r.note if r else "", state=st,
         ))
-    done_cnt = sum(1 for x in procs if x["act_end"])
-    cur_p = next((x for x in procs if x["act_start"] and not x["act_end"]), None)
-    return procs, done_cnt, cur_p, ng_sum
+    active = [x for x in procs if not x["skip"]]
+    done_cnt = sum(1 for x in active if x["act_end"])
+    cur_p = next((x for x in active if x["act_start"] and not x["act_end"]), None)
+    return procs, done_cnt, len(active), cur_p, ng_sum
+
+
+def collect_wip_jobs(line, view_day):
+    v_iso = view_day.isoformat()
+    past = Plan.query.filter(Plan.line == line, Plan.day < view_day,
+                             Plan.day >= view_day - timedelta(days=14)).order_by(Plan.day.desc()).all()
+    if not past:
+        return []
+    pmap_plan = {p.id: p for p in past}
+    p_items = Item.query.filter(Item.plan_id.in_(pmap_plan.keys())).order_by(Item.plan_id.desc(), Item.seq).all()
+    if not p_items:
+        return []
+    pmap = {(r.item_id, r.proc_code): r for r in ItemProcess.query.filter(ItemProcess.item_id.in_([i.id for i in p_items]))}
+    sch_by_p = {pl.id: schedule(pl, [x for x in p_items if x.plan_id == pl.id]) for pl in past}
+    wips = []
+    for it in p_items:
+        pl = pmap_plan[it.plan_id]
+        procs, p_done, p_tot, cur_p, ng_sum = build_job_processes(it, sch_by_p[pl.id][it.id], pmap, pl.day, view_day, pl.mode)
+        started = bool(it.act_start) or any(x["act_start"] or x["act_end"] for x in procs)
+        due_today = any((not x["skip"]) and (not x["act_end"]) and x["plan_day"] == v_iso for x in procs)
+        worked_today = any(x["act_day"] == v_iso or x["act_end_day"] == v_iso for x in procs)
+        if ((p_done < p_tot) and (started or due_today)) or worked_today:
+            wips.append(dict(
+                id=it.id, origin_day=pl.day.isoformat(), origin_short=pl.day.strftime("%d/%m"),
+                model=it.model, wo=it.wo, qty=it.qty, lot=it.lot, ct=it.ct,
+                processes=procs, proc_done=p_done, proc_total=p_tot,
+                cur_proc=cur_p, ng_total=ng_sum, scheduled_today=due_today,
+                pending_names=[x["name"] for x in procs if not x["skip"] and not x["act_end"]],
+            ))
+    return wips
 
 
 def payload(plan):
@@ -321,15 +432,16 @@ def payload(plan):
             state = "warn" if planned and diff / planned > -0.05 else "bad"
         sd = ab(it.act_start) - s["s_abs"] if it.act_start and s["s_abs"] else None
         ed = ab(it.act_end) - s["e_abs"] if it.act_end and s["e_abs"] else None
-        procs, p_done, cur_p, ng_sum = build_job_processes(it, s, proc_map)
+        procs, p_done, p_tot, cur_p, ng_sum = build_job_processes(it, s, proc_map, plan.day, plan.day, plan.mode)
         jobs.append(dict(id=it.id, model=it.model, wo=it.wo, qty=it.qty, lot=it.lot, ct=it.ct,
+                         origin_day=plan.day.isoformat(), origin_short=plan.day.strftime("%d/%m"),
                          uph=round(3600 / it.ct) if it.ct else 0, remark=it.remark, plan=s["per"],
                          actual=a, start=s["start"], end=s["end"], s_abs=s["s_abs"], e_abs=s["e_abs"],
                          co=s["co"], over=s["over"], act_start=it.act_start, act_end=it.act_end,
                          start_delta=sd, end_delta=ed,
                          act_s_abs=ab(it.act_start) if it.act_start else None,
                          act_e_abs=ab(it.act_end) if it.act_end else None, done=done, diff=diff, state=state,
-                         processes=procs, proc_done=p_done, proc_total=len(PROCESSES),
+                         processes=procs, proc_done=p_done, proc_total=p_tot,
                          cur_proc=cur_p, ng_total=ng_sum))
     delays, total = [], 0
     for d in Delay.query.filter_by(plan_id=plan.id).order_by(Delay.id):
@@ -339,8 +451,9 @@ def payload(plan):
                            proc_name=PROC_MAP.get(d.proc_code or "", ""),
                            start=d.start, end=d.end, cause=d.cause,
                            action=d.action, minutes=m))
+    wip_jobs = collect_wip_jobs(plan.line, plan.day)
     return dict(exists=True, line=plan.line, day=plan.day.isoformat(), rev=plan.rev, mode=plan.mode,
-                tl=timeline(plan.mode), jobs=jobs, delays=delays, loss=total,
+                tl=timeline(plan.mode), jobs=jobs, wip_jobs=wip_jobs, delays=delays, loss=total,
                 processes=[dict(code=c, name=n, offset=o) for c, n, o in PROCESSES],
                 open_delay=any(not d["end"] for d in delays))
 
@@ -811,7 +924,7 @@ def export_excel(line, d):
     ws2.row_dimensions[hr2].height = 30
 
     r2 = hr2 + 1
-    state_lbl = {"wait": "รอเริ่ม", "run": "กำลังทำ", "ok": "ปกติ", "late": "ล่าช้า/NG"}
+    state_lbl = {"wait": "รอเริ่ม", "next": "นัดวันถัดไป", "run": "กำลังทำ", "ok": "ปกติ", "late": "ล่าช้า/NG", "skip": "ข้าม (N/A)"}
     if not data["jobs"]:
         ws2.merge_cells(start_row=r2, start_column=1, end_row=r2, end_column=p_cols)
         ce2 = ws2.cell(r2, 1, "ยังไม่มีรายการแผนการผลิต")
@@ -846,13 +959,16 @@ def export_excel(line, d):
                 is_last = idx_p == len(procs) - 1
                 bd = b_job_bottom if is_last else b_cell
                 st = pr["state"]
+                p_px = f"{pr['plan_day_short']} " if pr.get("plan_day_short") else ""
+                as_px = f"{pr['act_day_short']} " if pr.get("act_day_short") else ""
+                ae_px = f"{pr['act_end_day_short']} " if pr.get("act_end_day_short") else ""
                 row_vals = [
                     (5, pr["seq"], al_c, "0"),
                     (6, pr["name"], al_l, None),
-                    (7, pr["plan_start"] or "-", al_c, None),
-                    (8, pr["plan_end"] or "-", al_c, None),
-                    (9, pr["act_start"] or "-", al_c, None),
-                    (10, pr["act_end"] or ("กำลังทำ" if pr["act_start"] else "-"), al_c, None),
+                    (7, "-" if pr.get("skip") else (f"{p_px}{pr['plan_start']}".strip() or p_px.strip() or "-"), al_c, None),
+                    (8, "-" if pr.get("skip") else (f"{p_px}{pr['plan_end']}".strip() or "-"), al_c, None),
+                    (9, "ข้าม" if pr.get("skip") else (f"{as_px}{pr['act_start']}".strip() if pr["act_start"] else "-"), al_c, None),
+                    (10, "ข้าม" if pr.get("skip") else (f"{ae_px}{pr['act_end']}".strip() if pr["act_end"] else ("กำลังทำ" if pr["act_start"] else "-")), al_c, None),
                     (11, pr["duration"], al_r, "#,##0"),
                     (12, pr["end_delta"], al_r, "+#,##0;-#,##0;0"),
                     (13, pr["ok_qty"], al_r, "#,##0"),
@@ -886,7 +1002,7 @@ def export_excel(line, d):
 
     p_widths = {
         1: 7, 2: 24, 3: 18, 4: 11, 5: 7, 6: 18,
-        7: 10, 8: 10, 9: 10, 10: 11, 11: 13, 12: 15, 13: 10, 14: 10, 15: 24
+        7: 13, 8: 13, 9: 13, 10: 13, 11: 13, 12: 15, 13: 10, 14: 10, 15: 24
     }
     for ci, w in p_widths.items():
         ws2.column_dimensions[get_column_letter(ci)].width = w
@@ -994,18 +1110,39 @@ def _clean_hhmm(val):
     return val if re.fullmatch(r"\d\d:\d\d", val) else ""
 
 
+def _clean_day(val):
+    val = (val or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", val):
+        try:
+            date.fromisoformat(val)
+            return val
+        except ValueError:
+            pass
+    return ""
+
+
 @app.post("/item/<int:iid>/processes")
 def save_item_processes(iid):
     it = db.get_or_404(Item, iid)
     p = db.session.get(Plan, it.plan_id)
+    orig_iso = p.day.isoformat()
     f = request.form
     existing = {r.proc_code: r for r in ItemProcess.query.filter_by(item_id=iid)}
     for code, _, _ in PROCESSES:
         r = existing.get(code) or ItemProcess(item_id=iid, proc_code=code)
+        pd_val = _clean_day(f.get(f"pd_{code}"))
+        r.plan_day = "" if pd_val == orig_iso else pd_val
         r.plan_start = _clean_hhmm(f.get(f"ps_{code}"))
         r.plan_end = _clean_hhmm(f.get(f"pe_{code}"))
+        r.act_day = _clean_day(f.get(f"ad_{code}"))
         r.act_start = _clean_hhmm(f.get(f"as_{code}"))
+        r.act_end_day = _clean_day(f.get(f"aed_{code}"))
         r.act_end = _clean_hhmm(f.get(f"ae_{code}"))
+        if not r.act_start:
+            r.act_day = ""
+        if not r.act_end:
+            r.act_end_day = ""
+        r.skip = bool(f.get(f"sk_{code}"))
         ok_raw = (f.get(f"ok_{code}") or "").strip()
         ng_raw = (f.get(f"ng_{code}") or "").strip()
         r.ok_qty = int(ok_raw) if ok_raw != "" else None
@@ -1015,6 +1152,9 @@ def save_item_processes(iid):
     db.session.flush()
     sync_item_times(it)
     db.session.commit()
+    ret = _clean_day(f.get("return_day"))
+    if ret:
+        return redirect(url_for("plan_page", line=p.line, d=ret))
     return back(p)
 
 
@@ -1027,21 +1167,41 @@ def api_stamp_process():
     if code not in PROC_MAP:
         abort(400)
     it = db.get_or_404(Item, iid)
+    p = db.session.get(Plan, it.plan_id)
     r = ItemProcess.query.filter_by(item_id=iid, proc_code=code).first()
     if not r:
         r = ItemProcess(item_id=iid, proc_code=code, ng_qty=0)
         db.session.add(r)
     cur_hm = _clean_hhmm(data.get("time")) or now().strftime("%H:%M")
+    stamp_d = _clean_day(data.get("day")) or prod_day().isoformat()
     if act == "start":
+        r.skip = False
+        r.act_day = stamp_d
         r.act_start = cur_hm
     elif act == "end":
+        r.skip = False
         if not r.act_start:
+            r.act_day = stamp_d
             r.act_start = cur_hm
+        r.act_end_day = stamp_d
         r.act_end = cur_hm
         if "ok_qty" in data and str(data["ok_qty"]).strip() != "":
             r.ok_qty = int(data["ok_qty"])
     elif act == "reset":
-        r.act_start, r.act_end = "", ""
+        r.act_day, r.act_start, r.act_end_day, r.act_end = "", "", "", ""
+    elif act == "skip_toggle":
+        r.skip = not bool(r.skip)
+    elif act == "shift_plan":
+        delta_d = int(data.get("days", 1))
+        cascade = bool(data.get("cascade", True))
+        codes = [c for c, _, _ in PROCESSES]
+        t_codes = codes[codes.index(code):] if cascade else [code]
+        existing = {x.proc_code: x for x in ItemProcess.query.filter_by(item_id=iid)}
+        for tc in t_codes:
+            tr = existing.get(tc) or ItemProcess(item_id=iid, proc_code=tc, ng_qty=0)
+            nd = max(p.day, _parse_iso_day(tr.plan_day, p.day) + timedelta(days=delta_d))
+            tr.plan_day = "" if nd == p.day else nd.isoformat()
+            db.session.add(tr)
     elif act == "ng_add":
         r.ng_qty = max(0, (r.ng_qty or 0) + int(data.get("delta", 1)))
     elif act == "qty":
@@ -1058,11 +1218,11 @@ def api_stamp_process():
     db.session.flush()
     sync_item_times(it)
     db.session.commit()
-    p = db.session.get(Plan, it.plan_id)
     if request.is_json or request.accept_mimetypes.best == "application/json":
         return jsonify(ok=True, item_id=iid, proc_code=code,
-                       act_start=r.act_start, act_end=r.act_end,
-                       ok_qty=r.ok_qty, ng_qty=r.ng_qty or 0,
+                       act_day=r.act_day, act_start=r.act_start,
+                       act_end_day=r.act_end_day, act_end=r.act_end,
+                       skip=bool(r.skip), ok_qty=r.ok_qty, ng_qty=r.ng_qty or 0,
                        item_act_start=it.act_start, item_act_end=it.act_end)
     return back(p)
 
@@ -1111,8 +1271,19 @@ def display(line):
 
 @app.route("/api/plan/<line>")
 def api_plan(line):
-    p = get_plan(line, request.args.get("d") or prod_day().isoformat())
-    r = jsonify(payload(p) if p else dict(exists=False))
+    d_str = request.args.get("d") or prod_day().isoformat()
+    p = get_plan(line, d_str)
+    if p:
+        body = payload(p)
+    else:
+        try:
+            v_day = date.fromisoformat(d_str)
+        except ValueError:
+            abort(404)
+        body = dict(exists=False, line=line, day=d_str, jobs=[],
+                    wip_jobs=collect_wip_jobs(line, v_day),
+                    processes=[dict(code=c, name=n, offset=o) for c, n, o in PROCESSES])
+    r = jsonify(body)
     r.headers["Cache-Control"] = "no-store"
     return r
 

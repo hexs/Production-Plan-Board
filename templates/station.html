@@ -59,7 +59,7 @@ async function apiStamp(iid, action, extra = {}) {
   const r = await fetch("/api/stamp_process", {
     method: "POST",
     headers: {"Content-Type": "application/json", "Accept": "application/json"},
-    body: JSON.stringify({item_id: iid, proc_code: CUR_PROC, action, ...extra})
+    body: JSON.stringify({item_id: iid, proc_code: CUR_PROC, action, day: DAY, ...extra})
   });
   if (r.ok) await loadPlan();
 }
@@ -72,64 +72,90 @@ function saveQty(iid, btn) {
   apiStamp(iid, "qty", {ok_qty: okVal, ng_qty: ngVal, note: ntVal});
 }
 
+const ST_LBL = {
+  wait: "รอเริ่ม", next: "นัดวันถัดไป", run: "กำลังทำอยู่",
+  ok: "เสร็จแล้ว", late: "ล่าช้า / มี NG", skip: "ข้ามสถานี (N/A)"
+};
+
+function renderCard(j, badgeTxt, isWip) {
+  const pr = (j.processes || []).find(p => p.code === CUR_PROC) || {};
+  const st = pr.state || "wait";
+  const okDef = pr.ok_qty != null ? pr.ok_qty : "";
+  const ngDef = pr.ng_qty || 0;
+  const pDayTag = pr.plan_day_short ? `<span class="mute sm">(${esc(pr.plan_day_short)})</span> ` : "";
+  const asDayTag = pr.act_day_short ? `${esc(pr.act_day_short)} ` : "";
+  const aeDayTag = pr.act_end_day_short ? `${esc(pr.act_end_day_short)} ` : "";
+  return `
+  <div class="card st-job bd-${st} ${isWip ? "wip-box" : ""}">
+    <div class="bar" style="margin-bottom:10px">
+      <div>
+        <span class="badge ${isWip ? "wip-tag" : "rev"}">${esc(badgeTxt)}</span>
+        <b style="font-size:1.25rem;margin-left:6px">${esc(j.model)}</b>
+        <div class="mute sm" style="margin-top:2px">WO: <b>${esc(j.wo || "-")}</b> &nbsp;|&nbsp; จำนวนแผน: <b>${j.qty.toLocaleString()}</b> ชิ้น</div>
+      </div>
+      <span class="mp st-${st} sp" style="font-size:.88rem;padding:4px 10px">${esc(pr.name || CUR_PROC)} — ${ST_LBL[st] || st}</span>
+    </div>
+
+    <div class="st-times">
+      <div class="st-tbox">
+        <span class="mute sm">แผนสถานีนี้</span>
+        <b>${pDayTag}${esc(pr.plan_start || "--:--")} – ${esc(pr.plan_end || "--:--")}</b>
+      </div>
+      <div class="st-tbox">
+        <span class="mute sm">เริ่มจริง</span>
+        <b class="${pr.act_start ? "s-ok" : ""}">${asDayTag}${esc(pr.act_start || "--:--")}</b>
+      </div>
+      <div class="st-tbox">
+        <span class="mute sm">จบจริง</span>
+        <b class="${pr.act_end ? "s-ok" : ""}">${aeDayTag}${esc(pr.act_end || "--:--")}</b>
+        ${pr.duration != null ? `<span class="mute sm">(${pr.duration} นาที)</span>` : ""}
+      </div>
+    </div>
+
+    <div class="st-actions">
+      <button type="button" class="st-big start" onclick="apiStamp(${j.id}, 'start')">
+        ▶ ${pr.act_start ? "อัปเดตเวลาเริ่ม" : "เริ่มงานตอนนี้"}
+      </button>
+      <button type="button" class="st-big end" onclick="apiStamp(${j.id}, 'end')">
+        ⏹ ${pr.act_end ? "อัปเดตเวลาจบ" : "จบงานตอนนี้"}
+      </button>
+      <button type="button" class="g sm" title="เลื่อนสถานีนี้และถัดไปไปวันพรุ่งนี้" onclick="apiStamp(${j.id}, 'shift_plan', {days: 1, cascade: true})">เลื่อน +1 วัน↓</button>
+      <button type="button" class="g sm" onclick="apiStamp(${j.id}, 'skip_toggle')">${pr.skip ? "ยกเลิกข้าม" : "ข้าม (N/A)"}</button>
+      <button type="button" class="x sm" onclick="if(confirm('ล้างเวลาเริ่ม-จบของสถานีนี้?')) apiStamp(${j.id}, 'reset')">ล้างเวลา</button>
+    </div>
+
+    <div class="bar form-box" style="margin-top:12px;gap:10px">
+      <label class="bar sm" style="gap:5px">OK <input type="number" min="0" class="n in-ok" value="${okDef}" placeholder="${j.qty}" style="width:88px"></label>
+      <label class="bar sm" style="gap:5px">NG <input type="number" min="0" class="n in-ng" value="${ngDef}" style="width:76px"></label>
+      <button type="button" class="x sm" onclick="apiStamp(${j.id}, 'ng_add', {delta: 1})">+1 NG</button>
+      <input class="in-nt" value="${esc(pr.note || "")}" placeholder="หมายเหตุประจำจุด..." style="flex:1;min-width:150px">
+      <button type="button" class="g sm" onclick="saveQty(${j.id}, this)">บันทึกยอด/หมายเหตุ</button>
+    </div>
+  </div>`;
+}
+
 function renderJobs() {
   const box = document.getElementById("jobList");
-  if (!DATA || !DATA.exists || !DATA.jobs.length) {
-    box.innerHTML = `<div class="card mute" style="text-align:center;padding:32px">ยังไม่มีรายการแผนการผลิตของวันที่ ${esc(DAY)}</div>`;
+  const jobs = (DATA && DATA.jobs) || [];
+  const allWips = (DATA && DATA.wip_jobs) || [];
+  const wips = allWips.filter(w => {
+    const pr = (w.processes || []).find(p => p.code === CUR_PROC);
+    return pr && !pr.skip && (!pr.act_end || pr.act_day === DAY || pr.act_end_day === DAY);
+  });
+  if (!wips.length && !jobs.length) {
+    box.innerHTML = `<div class="card mute" style="text-align:center;padding:32px">ไม่มีงานของวันนี้ และไม่มีงานค้างสำหรับสถานีนี้ (${esc(DAY)})</div>`;
     return;
   }
-  const stLabel = {wait: "รอเริ่ม", run: "กำลังทำอยู่", ok: "เสร็จแล้ว", late: "ล่าช้า / มี NG"};
-  box.innerHTML = DATA.jobs.map((j, idx) => {
-    const pr = (j.processes || []).find(p => p.code === CUR_PROC) || {};
-    const st = pr.state || "wait";
-    const okDef = pr.ok_qty != null ? pr.ok_qty : "";
-    const ngDef = pr.ng_qty || 0;
-    return `
-    <div class="card st-job bd-${st}">
-      <div class="bar" style="margin-bottom:10px">
-        <div>
-          <span class="badge rev">#${idx + 1}</span>
-          <b style="font-size:1.25rem;margin-left:6px">${esc(j.model)}</b>
-          <div class="mute sm" style="margin-top:2px">WO: <b>${esc(j.wo || "-")}</b> &nbsp;|&nbsp; จำนวนแผน: <b>${j.qty.toLocaleString()}</b> ชิ้น</div>
-        </div>
-        <span class="mp st-${st} sp" style="font-size:.88rem;padding:4px 10px">${esc(pr.name || CUR_PROC)} — ${stLabel[st] || st}</span>
-      </div>
-
-      <div class="st-times">
-        <div class="st-tbox">
-          <span class="mute sm">เวลาตามแผน</span>
-          <b>${esc(pr.plan_start || "--:--")} – ${esc(pr.plan_end || "--:--")}</b>
-        </div>
-        <div class="st-tbox">
-          <span class="mute sm">เริ่มจริง</span>
-          <b class="${pr.act_start ? 's-ok' : ''}">${esc(pr.act_start || "--:--")}</b>
-        </div>
-        <div class="st-tbox">
-          <span class="mute sm">จบจริง</span>
-          <b class="${pr.act_end ? 's-ok' : ''}">${esc(pr.act_end || "--:--")}</b>
-          ${pr.duration != null ? `<span class="mute sm">(${pr.duration} นาที)</span>` : ""}
-        </div>
-      </div>
-
-      <div class="st-actions">
-        <button type="button" class="st-big start" onclick="apiStamp(${j.id}, 'start')">
-          ▶ ${pr.act_start ? "อัปเดตเวลาเริ่ม" : "เริ่มงานตอนนี้"}
-        </button>
-        <button type="button" class="st-big end" onclick="apiStamp(${j.id}, 'end')">
-          ⏹ ${pr.act_end ? "อัปเดตเวลาจบ" : "จบงานตอนนี้"}
-        </button>
-        <button type="button" class="x sm" onclick="if(confirm('ล้างเวลาเริ่ม-จบของสถานีนี้?')) apiStamp(${j.id}, 'reset')">ล้างเวลา</button>
-      </div>
-
-      <div class="bar form-box" style="margin-top:12px;gap:10px">
-        <label class="bar sm" style="gap:5px">OK <input type="number" min="0" class="n in-ok" value="${okDef}" placeholder="${j.qty}" style="width:88px"></label>
-        <label class="bar sm" style="gap:5px">NG <input type="number" min="0" class="n in-ng" value="${ngDef}" style="width:76px"></label>
-        <button type="button" class="x sm" onclick="apiStamp(${j.id}, 'ng_add', {delta: 1})">+1 NG</button>
-        <input class="in-nt" value="${esc(pr.note || "")}" placeholder="หมายเหตุประจำจุด..." style="flex:1;min-width:150px">
-        <button type="button" class="g sm" onclick="saveQty(${j.id}, this)">บันทึกยอด/หมายเหตุ</button>
-      </div>
-    </div>`;
-  }).join("");
+  let html = "";
+  if (wips.length) {
+    html += `<h2 style="margin:6px 0 10px">📦 งานค้างรอดำเนินการจากวันก่อน (${wips.length} รายการ)</h2>`;
+    html += wips.map(w => renderCard(w, `ค้างจาก ${w.origin_short}`, true)).join("");
+  }
+  if (jobs.length) {
+    if (wips.length) html += `<h2 style="margin:18px 0 10px">📋 แผนงานของวันนี้ (${esc(DAY)})</h2>`;
+    html += jobs.map((j, idx) => renderCard(j, `#${idx + 1}`, false)).join("");
+  }
+  box.innerHTML = html;
 }
 
 async function loadPlan() {

@@ -20,9 +20,15 @@ const f = m => { m %= 1440; return Math.floor(m / 60) + ":" + String(m % 60).pad
 
 function render() {
   if (!D) return;
+  const WIPS = D.wip_jobs || [];
   if (!D.exists) {
-    $("now").textContent = "ยังไม่มีแผนของวันนี้";
-    $("board").innerHTML = "";
+    $("date").textContent = D.day || "";
+    $("rev").textContent = "WIP";
+    const wTxt = WIPS.length ? ` &nbsp; <span class="tv-wip-tag">📦 มีงานค้างจากวันก่อน ${WIPS.length} WO</span>` : "";
+    $("now").innerHTML = `<b>ยังไม่มีแผนสายพานหลักของวันนี้</b>${wTxt}`;
+    $("board").innerHTML = WIPS.length ? `<div class="board-box" style="padding:1vw 1.2vw">${WIPS.map(w =>
+      `<div style="padding:.45vw 0;border-bottom:1px solid var(--line)"><b>${esc(w.model)}</b> &nbsp; <span class="mute">WO ${esc(w.wo)} ×${w.qty} (ค้างจาก ${esc(w.origin_short)}: ${esc((w.pending_names || []).join(", "))})</span></div>`
+    ).join("")}</div>` : "";
     $("foot").innerHTML = "";
     return;
   }
@@ -32,17 +38,29 @@ function render() {
   if (t < 480) t += 1440;
   const TL = D.tl, S = TL.slots, END = TL.start + TL.total, x = m => (m - TL.start) / TL.total * 100;
   const cur = S.find(s => t >= s.start && t < s.end);
-  const actRun = D.jobs.find(j => (j.act_s_abs != null && j.act_e_abs == null) || j.cur_proc);
-  const plnRun = D.jobs.find(j => j.s_abs != null && t >= j.s_abs && t < j.e_abs && j.act_e_abs == null);
+  const hasSameDayOpen = j => !(j.processes || []).length || j.processes.some(p => !p.skip && !p.act_end && p.state !== "next");
+  const actRun = D.jobs.find(j => j.cur_proc || (j.act_s_abs != null && j.act_e_abs == null && hasSameDayOpen(j)));
+  const plnRun = D.jobs.find(j => j.s_abs != null && t >= j.s_abs && t < j.e_abs && j.act_e_abs == null && hasSameDayOpen(j));
   const run = actRun || plnRun;
   const chg = !actRun ? D.jobs.find(j => j.co && t >= j.co.s_abs && t < j.co.e_abs) : null;
   const nxt = D.jobs.find(j => j.act_s_abs == null && j.act_e_abs == null && !(run && j.id === run.id) && !(chg && j.id === chg.id) && (j.s_abs == null || j.s_abs > t));
   const dl = v => v == null ? "" : ` <span class="${v > 0 ? "s-bad" : "s-ok"}">(${v > 0 ? "+" : ""}${v} นาที)</span>`;
 
+  const wipRun = WIPS.find(w => w.cur_proc);
   const pipeHtml = j => {
     if (!j.processes || !j.processes.length) return "";
     return `<div class="tv-pipe">${j.processes.map(pr => {
-      const tm = pr.act_start ? `${pr.act_start}–${pr.act_end || "..."}` : `แผน ${pr.plan_start || "--:--"}`;
+      let tm = "";
+      if (pr.skip) tm = "ข้าม (N/A)";
+      else if (pr.act_start) {
+        const sp = pr.act_day_short ? pr.act_day_short + " " : "";
+        const ep = pr.act_end_day_short && pr.act_end_day_short !== pr.act_day_short ? pr.act_end_day_short + " " : "";
+        tm = `${sp}${pr.act_start}–${pr.act_end ? ep + pr.act_end : "..."}`;
+      } else if (pr.plan_day_short) {
+        tm = `นัด ${pr.plan_day_short}${pr.plan_start ? " " + pr.plan_start : ""}`;
+      } else {
+        tm = `แผน ${pr.plan_start || "--:--"}`;
+      }
       const ng = pr.ng_qty ? `<em class="tv-ng">NG ${pr.ng_qty}</em>` : "";
       return `<div class="tv-st st-${pr.state}">
         <div class="tv-sn"><span>${pr.seq}.${esc(pr.name)}</span>${ng}</div>
@@ -57,14 +75,21 @@ function render() {
     const p = Math.min(100, run.done / run.qty * 100);
     const curStage = run.cur_proc ? ` &nbsp; <span class="tv-cur-tag">▶ สถานีปัจจุบัน: ${esc(run.cur_proc.name)} (เริ่ม ${esc(run.cur_proc.act_start)})</span>` : "";
     const ngBadge = run.ng_total > 0 ? ` &nbsp; <span class="tv-ng-sum">NG รวม ${run.ng_total}</span>` : "";
-    $("now").innerHTML = `<div class="tv-now-top"><b>${esc(run.model)}</b> &nbsp; <span class="mute">WO ${esc(run.wo)} &nbsp; ${run.uph}/ชม.</span>${curStage}${ngBadge}
+    const wipSub = wipRun ? ` &nbsp; <span class="tv-wip-tag">📦 WIP กำลังทำ: ${esc(wipRun.model)} @ ${esc(wipRun.cur_proc.name)}</span>` : "";
+    $("now").innerHTML = `<div class="tv-now-top"><b>${esc(run.model)}</b> &nbsp; <span class="mute">WO ${esc(run.wo)} &nbsp; ${run.uph}/ชม.</span>${curStage}${ngBadge}${wipSub}
       <span class="tv-now-stat">${run.done.toLocaleString()} / ${run.qty.toLocaleString()} ชิ้น
       ${run.state !== "wait" ? `<b class="s-${run.state}"> &nbsp; ${run.diff > 0 ? "+" : ""}${run.diff}</b>` : ""}
       &nbsp; <span class="mute">เริ่มจริง ${run.act_start || "--:--"}</span>${dl(run.start_delta)}</span></div>
       <div class="prog"><i style="width:${p}%"></i></div>
       ${pipeHtml(run)}`;
+  } else if (wipRun) {
+    $("now").innerHTML = `<div class="tv-now-top"><span class="tv-wip-tag">📦 งานค้างจาก ${esc(wipRun.origin_short)}</span> &nbsp; <b>${esc(wipRun.model)}</b> &nbsp; <span class="mute">WO ${esc(wipRun.wo)} ×${wipRun.qty}</span>
+      &nbsp; <span class="tv-cur-tag">▶ กำลังทำ: ${esc(wipRun.cur_proc.name)} (เริ่ม ${esc(wipRun.cur_proc.act_start)})</span>
+      <span class="tv-now-stat">เสร็จแล้ว <b>${wipRun.proc_done}/${wipRun.proc_total}</b> สถานี</span></div>
+      ${pipeHtml(wipRun)}`;
   } else {
-    $("now").innerHTML = `<b>ไม่มีงานในช่วงนี้</b>`;
+    const wHint = WIPS.length ? ` &nbsp; <span class="tv-wip-tag">📦 มีงานค้างรอดำเนินการ ${WIPS.length} WO</span>` : "";
+    $("now").innerHTML = `<b>ไม่มีงานสายพานหลักในช่วงนี้</b>${wHint}`;
   }
 
   const rng = (a, b) => S.map(s => [Math.max(a, s.start), Math.min(b, s.end)]).filter(([l, h]) => h > l);
@@ -103,9 +128,12 @@ function render() {
   $("board").innerHTML = h;
   const openDl = D.delays.find(x => !x.end);
   const openTxt = openDl ? ` (กำลังหยุด${openDl.proc_name ? "ที่ " + esc(openDl.proc_name) : ""}: ${esc(openDl.cause)})` : "";
+  const wipOpen = WIPS.filter(w => w.proc_done < w.proc_total);
+  const wipFoot = wipOpen.length ? `<span class="tv-wip-foot">📦 WIP ค้าง <b>${wipOpen.length} WO</b> (${esc(wipOpen.slice(0, 2).map(w => w.model).join(", "))}${wipOpen.length > 2 ? "…" : ""})</span>` : "";
   $("foot").innerHTML = `<span class="${D.open_delay ? "s-bad" : ""}">หยุดวันนี้ <b>${D.delays.length}</b> ครั้ง รวม <b>${D.loss} นาที</b>${openTxt}</span>
+    ${wipFoot}
     ${nxt ? `<span>ถัดไป: <b>${esc(nxt.model)}</b> ×${nxt.qty} เริ่ม ${nxt.start}</span>` : ""}
-    <div class="lg"><span><i class="pl"></i>Plan</span><span><i class="ok"></i>Actual</span><span><i class="od"></i>เกินแผน</span></div>`;
+    <div class="lg"><span><i class="pl"></i>Plan</span><span><i class="ok"></i>Actual</span><span><i class="nx"></i>นัดวันถัดไป</span><span><i class="od"></i>เกินแผน</span></div>`;
 }
 
 async function load() {
