@@ -1,0 +1,155 @@
+{% extends "base.html" %}
+{% block title %}Station Stamp — HW {{ line }}{% endblock %}
+{% block body %}
+<div class="wrap st-wrap">
+  <div class="card bar">
+    <div>
+      <h1>HW {{ line }} — ลงเวลารายสถานี</h1>
+      <div class="mute sm">เลือกสถานีที่ปฏิบัติงาน แล้วกดเริ่ม/จบงานของแต่ละ WO ได้ทันที</div>
+    </div>
+    <div class="bar sp">
+      <input type="date" id="dayPick" value="{{ d }}" onchange="changeDay(this.value)">
+      <b id="stClock" style="font-size:1.25rem;font-variant-numeric:tabular-nums"></b>
+      <a class="btn g sm" href="{{ url_for('plan_page', line=line, d=d) }}">หน้าแผน</a>
+      <a class="btn g sm" href="{{ url_for('display', line=line) }}" target="_blank">จอ TV</a>
+    </div>
+  </div>
+
+  <div class="st-tabs" id="procTabs">
+    {% for code, name, _ in processes %}
+    <button type="button" class="st-tab" data-code="{{ code }}" onclick="selectProc('{{ code }}')">
+      <span class="sm mute">{{ loop.index }}.</span> <b>{{ name }}</b>
+    </button>
+    {% endfor %}
+  </div>
+
+  <div id="jobList"></div>
+</div>
+
+<script>
+const LINE = {{ line | tojson }};
+let DAY = {{ d | tojson }};
+let CUR_PROC = localStorage.getItem("st_proc_" + LINE) || {{ proc | tojson }};
+let DATA = null;
+
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+function syncTabs() {
+  document.querySelectorAll(".st-tab").forEach(b => {
+    b.classList.toggle("active", b.dataset.code === CUR_PROC);
+  });
+}
+
+function selectProc(code) {
+  CUR_PROC = code;
+  localStorage.setItem("st_proc_" + LINE, code);
+  const u = new URL(location.href);
+  u.searchParams.set("proc", code);
+  history.replaceState(null, "", u);
+  syncTabs();
+  renderJobs();
+}
+
+function changeDay(newDay) {
+  if (!newDay) return;
+  location.href = `/station/${encodeURIComponent(LINE)}?d=${encodeURIComponent(newDay)}&proc=${encodeURIComponent(CUR_PROC)}`;
+}
+
+async function apiStamp(iid, action, extra = {}) {
+  const r = await fetch("/api/stamp_process", {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "Accept": "application/json"},
+    body: JSON.stringify({item_id: iid, proc_code: CUR_PROC, action, ...extra})
+  });
+  if (r.ok) await loadPlan();
+}
+
+function saveQty(iid, btn) {
+  const card = btn.closest(".st-job");
+  const okVal = card.querySelector(".in-ok").value;
+  const ngVal = card.querySelector(".in-ng").value;
+  const ntVal = card.querySelector(".in-nt").value;
+  apiStamp(iid, "qty", {ok_qty: okVal, ng_qty: ngVal, note: ntVal});
+}
+
+function renderJobs() {
+  const box = document.getElementById("jobList");
+  if (!DATA || !DATA.exists || !DATA.jobs.length) {
+    box.innerHTML = `<div class="card mute" style="text-align:center;padding:32px">ยังไม่มีรายการแผนการผลิตของวันที่ ${esc(DAY)}</div>`;
+    return;
+  }
+  const stLabel = {wait: "รอเริ่ม", run: "กำลังทำอยู่", ok: "เสร็จแล้ว", late: "ล่าช้า / มี NG"};
+  box.innerHTML = DATA.jobs.map((j, idx) => {
+    const pr = (j.processes || []).find(p => p.code === CUR_PROC) || {};
+    const st = pr.state || "wait";
+    const okDef = pr.ok_qty != null ? pr.ok_qty : "";
+    const ngDef = pr.ng_qty || 0;
+    return `
+    <div class="card st-job bd-${st}">
+      <div class="bar" style="margin-bottom:10px">
+        <div>
+          <span class="badge rev">#${idx + 1}</span>
+          <b style="font-size:1.25rem;margin-left:6px">${esc(j.model)}</b>
+          <div class="mute sm" style="margin-top:2px">WO: <b>${esc(j.wo || "-")}</b> &nbsp;|&nbsp; จำนวนแผน: <b>${j.qty.toLocaleString()}</b> ชิ้น</div>
+        </div>
+        <span class="mp st-${st} sp" style="font-size:.88rem;padding:4px 10px">${esc(pr.name || CUR_PROC)} — ${stLabel[st] || st}</span>
+      </div>
+
+      <div class="st-times">
+        <div class="st-tbox">
+          <span class="mute sm">เวลาตามแผน</span>
+          <b>${esc(pr.plan_start || "--:--")} – ${esc(pr.plan_end || "--:--")}</b>
+        </div>
+        <div class="st-tbox">
+          <span class="mute sm">เริ่มจริง</span>
+          <b class="${pr.act_start ? 's-ok' : ''}">${esc(pr.act_start || "--:--")}</b>
+        </div>
+        <div class="st-tbox">
+          <span class="mute sm">จบจริง</span>
+          <b class="${pr.act_end ? 's-ok' : ''}">${esc(pr.act_end || "--:--")}</b>
+          ${pr.duration != null ? `<span class="mute sm">(${pr.duration} นาที)</span>` : ""}
+        </div>
+      </div>
+
+      <div class="st-actions">
+        <button type="button" class="st-big start" onclick="apiStamp(${j.id}, 'start')">
+          ▶ ${pr.act_start ? "อัปเดตเวลาเริ่ม" : "เริ่มงานตอนนี้"}
+        </button>
+        <button type="button" class="st-big end" onclick="apiStamp(${j.id}, 'end')">
+          ⏹ ${pr.act_end ? "อัปเดตเวลาจบ" : "จบงานตอนนี้"}
+        </button>
+        <button type="button" class="x sm" onclick="if(confirm('ล้างเวลาเริ่ม-จบของสถานีนี้?')) apiStamp(${j.id}, 'reset')">ล้างเวลา</button>
+      </div>
+
+      <div class="bar form-box" style="margin-top:12px;gap:10px">
+        <label class="bar sm" style="gap:5px">OK <input type="number" min="0" class="n in-ok" value="${okDef}" placeholder="${j.qty}" style="width:88px"></label>
+        <label class="bar sm" style="gap:5px">NG <input type="number" min="0" class="n in-ng" value="${ngDef}" style="width:76px"></label>
+        <button type="button" class="x sm" onclick="apiStamp(${j.id}, 'ng_add', {delta: 1})">+1 NG</button>
+        <input class="in-nt" value="${esc(pr.note || "")}" placeholder="หมายเหตุประจำจุด..." style="flex:1;min-width:150px">
+        <button type="button" class="g sm" onclick="saveQty(${j.id}, this)">บันทึกยอด/หมายเหตุ</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+async function loadPlan() {
+  try {
+    const r = await fetch(`/api/plan/${encodeURIComponent(LINE)}?d=${encodeURIComponent(DAY)}`, {cache: "no-store"});
+    DATA = await r.json();
+    renderJobs();
+  } catch (e) {}
+}
+
+setInterval(() => {
+  document.getElementById("stClock").textContent = new Date().toLocaleTimeString("en-GB");
+}, 1000);
+document.getElementById("stClock").textContent = new Date().toLocaleTimeString("en-GB");
+syncTabs();
+loadPlan();
+setInterval(() => {
+  if (!document.activeElement || !["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) {
+    loadPlan();
+  }
+}, 5000);
+</script>
+{% endblock %}
